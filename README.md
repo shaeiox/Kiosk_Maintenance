@@ -76,21 +76,34 @@ the separate kiosk client configuration, this is normally
 setup it can instead be `.dev_data\hotkey\config.json`. Editing
 `packaging/config.example.json` alone does not change an installed launcher.
 
-For an existing client configuration, run this in an elevated PowerShell on the
-kiosk VM (the file contains settings, not maintenance passwords):
+For an existing client configuration, use `setshortcut.ps1` from the release
+bundle (or `packaging/setshortcut.ps1` in a source checkout). Run in an elevated
+PowerShell on the kiosk VM when the configuration is under Program Files:
 
 ```powershell
-$path = "$env:ProgramFiles\KioskMaintenance\client.config.json"
-$config = Get-Content -LiteralPath $path -Raw -Encoding UTF8 -ErrorAction Stop |
-    ConvertFrom-Json -ErrorAction Stop
-$config.launcher.hotkey = "Ctrl+Alt+Backspace"
-$json = $config | ConvertTo-Json -Depth 20
-[System.IO.File]::WriteAllText($path, $json, [System.Text.UTF8Encoding]::new($false))
+& "C:\Program Files\KioskMaintenance\setshortcut.ps1" `
+    -ConfigPath "C:\Program Files\KioskMaintenance\client.config.json" `
+    -Hotkey "Ctrl+Alt+Backspace"
 
-# Restart the configured task while the kiosk user is logged in.
+# Verify the task uses that same configuration, then restart it while the
+# kiosk user is logged in. The helper does not change the task or service.
+(Get-ScheduledTask -TaskName "KioskMaintenanceLauncher").Actions |
+    Format-List Execute, Arguments
 Stop-ScheduledTask -TaskName "KioskMaintenanceLauncher"
 Start-ScheduledTask -TaskName "KioskMaintenanceLauncher"
 ```
+
+The helper adds a missing `launcher` object or `hotkey` property, preserves
+existing settings (including `ui_command`), writes UTF-8 without a BOM and saves
+a timestamped `.bak-...` copy of the original via atomic file replacement.
+Malformed JSON and non-object `launcher` sections are rejected without changing
+the file. Use `-WhatIf` to preview without writing. The configuration must already
+exist; choose the actual path used by the launcher rather than an example file.
+
+**PowerShell `PropertyNotFound` on `hotkey`:** the previous direct assignment
+`$config.launcher.hotkey = ...` assumed the field already existed. Objects from
+`ConvertFrom-Json` require `Add-Member` to add an absent property. Use the helper
+above instead; this script fix itself does not require rebuilding the EXEs.
 
 An older packaged launcher that does not recognize `Backspace` must first be
 rebuilt from updated source and redeployed as part of the release bundle; a
