@@ -40,6 +40,7 @@ try {
         "packaging\uninstall.ps1",
         "packaging\recovery.ps1",
         "packaging\setshortcut.ps1",
+        "packaging\applyAPP.ps1",
         "packaging\config.example.json",
         "packaging\commands.example.json",
         "README.md"

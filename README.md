@@ -120,6 +120,65 @@ VM so the virtualization host does not intercept it. Actual global-hotkey
 registration must be verified on Windows; automated tests check configuration,
 virtual-key mapping and the registration call using Win32 test doubles.
 
+### Existing PowerShell kiosk shell (`applyAPP.ps1`)
+
+`packaging/applyAPP.ps1` is a standalone replacement for the user's watchdog;
+release bundles also include it. Its defaults match the existing deployment:
+
+- Kiosk: `C:\vkiosk.exe` (process `vkiosk`).
+- Fullscreen helper: `C:\Avid\fullscreen.exe`, receiving the argument `vkiosk`.
+- Maintenance detector: packaged `KioskMaintenanceUI.exe` in the **same Windows
+  session**, including both Login and Dashboard. Python development UIs are not
+  detected. Process presence is coordination only, not an authentication check.
+
+The script normally starts the kiosk first, then the helper if missing. While
+the Maintenance UI exists, it leaves the kiosk alive, defers kiosk/helper
+restarts, and stops only a helper whose **session and executable path** match.
+It never kills the kiosk, PowerShell shell, maintenance launcher or service.
+After Exit or a UI crash, supervision resumes on subsequent polling cycles.
+If the kiosk itself exits during Maintenance, it is restarted only after the
+UI closes. Default polling is 1 second, with a 5-second cooldown for child
+launch/stop retries to avoid rapid crash loops. The maintenance Scheduled Task
+still owns the launcher/hotkey; the watchdog never auto-starts the UI or changes
+`Ctrl+Alt+Backspace`/any configured shortcut.
+
+**External-helper caveat:** stopping `fullscreen.exe` must be confirmed safe on
+a test VM. It may not undo an existing TopMost flag or other window changes.
+Use `-KeepFullscreenDuringMaintenance` to leave an existing helper running
+(restarts remain deferred); in that mode the helper must cooperate on its own.
+Reliable window-focus/TopMost coordination may require changing the helper's
+source. No source or binary for this helper is shipped with this project.
+
+Deployment on the kiosk VM, without changing Winlogon or `RestrictRun`:
+
+1. Back up `C:\Avid\applyAPP.ps1` with a distinct timestamped name.
+2. Copy the new script to **that same path** with administrator privileges.
+   Installing Maintenance alone does not overwrite the external kiosk script.
+   Keep the script/executables writable only by trusted administrators.
+3. Sign out of the kiosk account and sign back in (or restart the test VM).
+   An already-running PowerShell loop does not reload a changed file. Do not
+   launch this alongside the original loop; the new per-session mutex prevents
+   duplicate *new* copies but cannot coordinate the original script.
+4. Verify normal kiosk startup; open Maintenance with the configured shortcut;
+   check that input focus is usable and `vkiosk` is still running; press Exit
+   and verify normal fullscreen-helper operation resumes. Test in a VM with an
+   independent administrator recovery path before deploying to a live kiosk.
+
+The existing Shell command can remain
+`PowerShell.exe -WindowStyle hidden -File C:\Avid\applyAPP.ps1`.
+Run the watchdog as the kiosk user, not as an elevated process or Session 0
+service. Optional parameters are `-AppPath`, `-FullscreenExe`, `-PollSeconds`,
+`-RestartDelaySeconds` and `-KeepFullscreenDuringMaintenance`. These do not
+alter service permissions or require exposing an administrator console to the
+kiosk account.
+
+Diagnostic messages go to the kiosk user's
+`%LOCALAPPDATA%\KioskMaintenance\logs\watchdog.log`. Repeated errors are throttled;
+one 1 MiB log plus one rotated backup is retained. A missing helper or a logging
+failure does not stop the supervision loop. PowerShell regression scenarios use
+process doubles and must be run where Windows PowerShell 5.1 or `pwsh` is
+available; actual helper/foreground behavior needs a Windows VM smoke test.
+
 ---
 
 ## Repository Structure
