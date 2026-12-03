@@ -64,10 +64,15 @@ class ActivationBridge(QObject):
     def close(self) -> None:
         if self._hwnd is None:
             return
+        import win32api
         import win32gui
 
         try:
             win32gui.DestroyWindow(self._hwnd)
+        except Exception:  # noqa: BLE001 - best effort
+            pass
+        try:
+            win32gui.UnregisterClass(UI_WINDOW_CLASS, win32api.GetModuleHandle(None))
         except Exception:  # noqa: BLE001 - best effort
             pass
         self._hwnd = None

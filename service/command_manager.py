@@ -316,16 +316,18 @@ class CommandManager:
         if template.shell is ShellKind.CMD:
             argv = [self._executable(template.argv[0])]
             argv.extend(self._substitute(token, params) for token in template.argv[1:])
+            out_encoding = self._encoding
         else:
             argv = self._powershell_argv(template.script)
+            out_encoding = "utf-8"
         timeout = float(min(spec.timeout, self._config.max_timeout_seconds))
         outcome = self._runner.run(argv, env=env, cwd=self._system32(), timeout=timeout)
         if outcome.spawn_error:
             raise ExecutionError(f"cannot start {template.shell.value} command: {outcome.spawn_error}")
         limit = self._config.max_output_bytes
         truncated = len(outcome.stdout) > limit or len(outcome.stderr) > limit
-        stdout = _decode(outcome.stdout[:limit], self._encoding)
-        stderr = _decode(outcome.stderr[:limit], self._encoding)
+        stdout = _decode(outcome.stdout[:limit], out_encoding)
+        stderr = _decode(outcome.stderr[:limit], out_encoding)
         if outcome.timed_out:
             stderr += f"\nThe command exceeded its {timeout:.0f}s time limit and was terminated.\n"
         return ActionResult(
@@ -363,6 +365,7 @@ class CommandManager:
             exe = os.path.join(self._system_root(), "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
         else:
             exe = "powershell"
+        utf8_preamble = "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
         return [
             exe,
             "-NoLogo",
@@ -373,7 +376,7 @@ class CommandManager:
             "-OutputFormat",
             "Text",
             "-Command",
-            script,
+            utf8_preamble + script,
         ]
 
     def _child_env(self, params: dict[str, Any]) -> dict[str, str]:
@@ -382,18 +385,23 @@ class CommandManager:
         if os.name == "nt":
             root = self._system_root()
             system32 = os.path.join(root, "System32")
+            ps_home = os.path.join(system32, "WindowsPowerShell", "v1.0")
             temp = os.environ.get("TEMP") or os.path.join(root, "Temp")
+            drive, _ = os.path.splitdrive(root)
             env = {
+                "SystemDrive": os.environ.get("SYSTEMDRIVE") or drive or "C:",
                 "SystemRoot": root,
                 "windir": root,
+                "COMPUTERNAME": os.environ.get("COMPUTERNAME", ""),
                 "PATH": os.pathsep.join(
                     [
                         system32,
                         root,
                         os.path.join(system32, "wbem"),
-                        os.path.join(system32, "WindowsPowerShell", "v1.0"),
+                        ps_home,
                     ]
                 ),
+                "PSModulePath": os.path.join(ps_home, "Modules"),
                 "PATHEXT": ".COM;.EXE;.BAT;.CMD",
                 "COMSPEC": os.path.join(system32, "cmd.exe"),
                 "TEMP": temp,

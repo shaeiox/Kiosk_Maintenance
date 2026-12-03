@@ -123,6 +123,23 @@ def test_ui_login_dashboard_and_console_offscreen(tmp_path: Path) -> None:
         dash = DashboardWindow(client, session, poll_seconds=30)
         assert dash.sidebar.count() == 8
 
+        # Index-0 default_action ('system.info') populates description and form immediately
+        sys_panel = dash._panels["System Information"]
+        assert sys_panel.description_label.text() != ""  # type: ignore[attr-defined]
+        assert sys_panel._form is not None  # type: ignore[attr-defined]
+
+        # DataTable.selected_row() tracks rows accurately even after column sorting
+        from PySide6.QtCore import Qt
+
+        proc_panel = dash._panels["Process Management"]
+        proc_panel.table.set_table(  # type: ignore[attr-defined]
+            ["Name", "PID"],
+            [{"Name": "alpha.exe", "PID": 100}, {"Name": "zeta.exe", "PID": 200}],
+        )
+        proc_panel.table.sortItems(0, Qt.SortOrder.DescendingOrder)  # type: ignore[attr-defined]
+        proc_panel.table.selectRow(0)  # type: ignore[attr-defined]
+        assert proc_panel.selected_row() == {"Name": "zeta.exe", "PID": 200}  # type: ignore[attr-defined]
+
         console_panel = dash._panels["Command Console"]
         console_panel.quick_edit.setText("whoami")  # type: ignore[attr-defined]
         console_panel._on_quick_command()  # type: ignore[attr-defined]

@@ -75,6 +75,19 @@ _WELL_KNOWN_SIDS = {
 PRIVILEGED_SIDS = frozenset({"S-1-5-18", "S-1-5-32-544"})
 
 
+def _as_c_long(value: int) -> int:
+    """Convert an unsigned 32-bit Win32 mask into a signed 32-bit C ``long``.
+
+    ``win32security.SetNamedSecurityInfo`` and ``GetNamedSecurityInfo`` parse
+    ``SecurityInfo`` with ``PyArg_ParseTuple("l")``, which on 64-bit Windows
+    (LLP64) rejects unsigned values >= ``0x80000000`` such as
+    ``PROTECTED_DACL_SECURITY_INFORMATION``.
+    """
+
+    masked = int(value) & 0xFFFFFFFF
+    return masked - 0x100000000 if masked & 0x80000000 else masked
+
+
 def is_windows() -> bool:
     return sys.platform == "win32"
 
@@ -203,7 +216,9 @@ def audit_path_permissions(
     problems: list[str] = []
     try:
         descriptor = win32security.GetNamedSecurityInfo(
-            str(target), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION | OWNER_SECURITY_INFORMATION
+            str(target),
+            SE_FILE_OBJECT,
+            _as_c_long(DACL_SECURITY_INFORMATION | OWNER_SECURITY_INFORMATION),
         )
     except Exception as exc:  # noqa: BLE001 - any failure means "cannot verify"
         return [f"cannot read the security descriptor ({exc})"]
@@ -300,7 +315,7 @@ def harden_path(
     win32security.SetNamedSecurityInfo(
         str(target),
         SE_FILE_OBJECT,
-        DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+        _as_c_long(DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION),
         None,
         None,
         dacl,

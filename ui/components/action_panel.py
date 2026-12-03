@@ -133,8 +133,8 @@ class ActionPanel(QWidget):
         self.status_label.setObjectName("Muted")
         layout.addWidget(self.status_label)
 
-        if default_action:
-            self.select_action(default_action)
+        if default_action and self.select_action(default_action):
+            pass
         elif self._actions:
             self._on_action_changed(0)
 
@@ -143,7 +143,11 @@ class ActionPanel(QWidget):
         index = self.action_combo.findData(action_id)
         if index < 0:
             return False
-        self.action_combo.setCurrentIndex(index)
+        if self.action_combo.currentIndex() == index:
+            if self._form is None:
+                self._on_action_changed(index)
+        else:
+            self.action_combo.setCurrentIndex(index)
         return True
 
     def current_action(self) -> dict[str, Any] | None:

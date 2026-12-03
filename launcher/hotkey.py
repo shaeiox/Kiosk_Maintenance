@@ -181,9 +181,15 @@ class HotkeyListener:
     def _destroy_window(self, win32gui: object) -> None:
         if self._hwnd is not None:
             try:
-                win32gui.DestroyWindow(self._hwnd)
+                win32gui.DestroyWindow(self._hwnd)  # type: ignore[attr-defined]
             except Exception as exc:  # noqa: BLE001 - best effort
                 self._log.debug("DestroyWindow: %s", exc)
+            try:
+                import win32api
+
+                win32gui.UnregisterClass(WINDOW_CLASS, win32api.GetModuleHandle(None))  # type: ignore[attr-defined]
+            except Exception as exc:  # noqa: BLE001 - best effort
+                self._log.debug("UnregisterClass: %s", exc)
             self._hwnd = None
 
     def _try_register(self) -> bool:

@@ -79,6 +79,8 @@ class DataTable(QTableWidget):
             for column_index, column in enumerate(columns):
                 item = QTableWidgetItem(_cell(row.get(column)))
                 item.setToolTip(_cell(row.get(column)))
+                if column_index == 0:
+                    item.setData(Qt.ItemDataRole.UserRole, dict(row))
                 self.setItem(row_index, column_index, item)
         self.resizeColumnsToContents()
         for index in range(len(columns)):
@@ -88,9 +90,14 @@ class DataTable(QTableWidget):
 
     def selected_row(self) -> dict[str, Any] | None:
         row = self.currentRow()
-        if row < 0 or row >= len(self._rows):
+        if row < 0 or row >= self.rowCount():
             return None
-        return self._rows[row]
+        first_item = self.item(row, 0)
+        if first_item is not None:
+            payload = first_item.data(Qt.ItemDataRole.UserRole)
+            if isinstance(payload, dict):
+                return payload
+        return self._rows[row] if row < len(self._rows) else None
 
     def row_count(self) -> int:
         return len(self._rows)
@@ -193,7 +200,7 @@ class ActionForm(QWidget):
 
         values = self.values()
         for param in self._params:
-            if param.get("required", True) and param["name"] not in values:
+            if param.get("required", True) and param.get("default") is None and param["name"] not in values:
                 return f"'{param['name']}' is required."
         return ""
 

@@ -254,10 +254,12 @@ class NamedPipeServer:
     def start(self) -> None:
         """Create the first pipe instance (fails if the name is taken) then accept."""
 
-        handle = self._create_instance(first=True)
-        self._close_handle(handle)
+        first_handle = self._create_instance(first=True)
         for index in range(self._max_connections):
-            thread = threading.Thread(target=self._worker, name=f"ipc-pipe-{index}", daemon=True)
+            initial = first_handle if index == 0 else None
+            thread = threading.Thread(
+                target=self._worker, args=(initial,), name=f"ipc-pipe-{index}", daemon=True
+            )
             thread.start()
             self._threads.append(thread)
         self._audit.log(
@@ -321,13 +323,17 @@ class NamedPipeServer:
         except Exception:  # noqa: BLE001 - best effort
             pass
 
-    def _worker(self) -> None:
+    def _worker(self, initial_handle: Any = None) -> None:
+        pending = initial_handle
         while not self._stop.is_set():
-            try:
-                handle = self._create_instance(first=False)
-            except MaintenanceError:
-                time.sleep(0.5)
-                continue
+            if pending is not None:
+                handle, pending = pending, None
+            else:
+                try:
+                    handle = self._create_instance(first=False)
+                except MaintenanceError:
+                    time.sleep(0.5)
+                    continue
             try:
                 if self._accept(handle):
                     self._serve(handle)  # takes ownership of the handle
@@ -340,6 +346,8 @@ class NamedPipeServer:
                     error=f"{type(exc).__name__}: {exc}",
                 )
                 self._close_handle(handle)
+        if pending is not None:
+            self._close_handle(pending)
 
     def _accept(self, handle: Any) -> bool:
         """Wait for a client; returns ``True`` when the pipe is connected."""
@@ -369,6 +377,8 @@ class NamedPipeServer:
                     return True
             with contextlib.suppress(Exception):
                 win32file.CancelIo(handle)
+            with contextlib.suppress(Exception):
+                win32file.GetOverlappedResult(handle, overlapped, True)
             return False
         finally:
             with contextlib.suppress(Exception):

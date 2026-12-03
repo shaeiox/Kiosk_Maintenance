@@ -60,13 +60,23 @@ class FakeSecurityDescriptor:
         return self._owner
 
 
+def _check_c_long(value: int, param_name: str) -> None:
+    """Match PyArg_ParseTuple('l') on 64-bit Windows (LLP64 signed 32-bit long)."""
+
+    if not isinstance(value, int) or not (-0x80000000 <= value <= 0x7FFFFFFF):
+        raise OverflowError(f"{param_name}: Python int too large to convert to C long")
+
+
 def _fake_win32security(current_sd: dict[str, FakeSecurityDescriptor]) -> Any:
     recorded: dict[str, Any] = {}
 
     def get_named_security_info(path: str, obj_type: int, info: int) -> FakeSecurityDescriptor:
+        _check_c_long(obj_type, "ObjectType")
+        _check_c_long(info, "SecurityInfo")
         return current_sd["sd"]
 
     def convert_sddl(sddl: str, revision: int) -> FakeSecurityDescriptor:
+        _check_c_long(revision, "StringSDRevision")
         assert revision == win32_utils.SDDL_REVISION_1
         if not _VALID_DACL_SDDL_RE.match(sddl):
             raise ValueError(f"WinError 1336 invalid SDDL ACL syntax: {sddl!r}")
@@ -81,6 +91,8 @@ def _fake_win32security(current_sd: dict[str, FakeSecurityDescriptor]) -> Any:
     def set_named_security_info(
         path: str, obj_type: int, info: int, owner: Any, group: Any, dacl: FakePyACL, sacl: Any
     ) -> None:
+        _check_c_long(obj_type, "ObjectType")
+        _check_c_long(info, "SecurityInfo")
         current_sd["sd"] = FakeSecurityDescriptor(dacl)
 
     return SimpleNamespace(
@@ -175,3 +187,36 @@ def test_win32_volume_service_and_eventlog_tuple_and_object_contracts(
     assert len(res.data) == 1
     assert res.data[0]["Source"] == "Service Control Manager"
     assert res.data[0]["Event ID"] == 0x1B58
+
+
+def test_simulated_windows_dev_service_create_admin_and_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Exercise the exact Windows path of `python -m tools.dev_service --create-admin admin`."""
+
+    from core.config import AuthConfig
+    from service.host import ServiceHost
+    from tools import dev_service
+
+    state = {"sd": FakeSecurityDescriptor(FakePyACL([]))}
+    fake_sec = _fake_win32security(state)
+    monkeypatch.setattr(win32_utils, "is_windows", lambda: True)
+    monkeypatch.setattr(win32_utils, "_pywin32", lambda: (None, None, None, None, fake_sec))
+    monkeypatch.setattr(dev_service, "is_windows", lambda: True)
+    monkeypatch.setattr(dev_service, "current_process_sid", lambda: "S-1-5-21-99-1001")
+
+    data_dir = tmp_path / "AppData" / "Local" / "KioskMaintenance" / "dev"
+    dev_sid = dev_service.current_process_sid()
+    extra_sids = (dev_sid,)
+    assert win32_utils.secure_data_directory(data_dir, extra_full_sids=extra_sids) == []
+
+    cfg = AppConfig(auth=AuthConfig(argon2_memory_cost=8192, argon2_time_cost=1, argon2_parallelism=1))
+    host = ServiceHost(cfg, data_dir=data_dir, extra_full_sids=extra_sids)
+    dev_service.create_admin(host, "admin", "correct horse battery staple")
+    # Running create_admin a second time updates cleanly without error
+    dev_service.create_admin(host, "admin", "correct horse battery staple")
+
+    server = dev_service.DevIpcServer(host, ("127.0.0.1", 0))
+    host.start(ipc_server=server)
+    server.stop()
+    host.stop()
