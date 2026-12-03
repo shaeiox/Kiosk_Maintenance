@@ -251,11 +251,13 @@ class CredentialStore:
         params: Argon2Params | None = None,
         *,
         require_secure_permissions: bool = True,
+        extra_full_sids: tuple[str, ...] = (),
     ) -> None:
         self.path = Path(path)
         self.params = params or Argon2Params()
         self.require_secure_permissions = require_secure_permissions
         self.missing = False
+        self._extra_full_sids = tuple(sid for sid in extra_full_sids if sid)
         self._users: dict[str, CredentialRecord] = {}
         self._loaded = False
         self._stamp: tuple[int, int] | None = None
@@ -295,7 +297,7 @@ class CredentialStore:
             return
         self.missing = False
         if self.require_secure_permissions:
-            problems = audit_path_permissions(self.path, PRIVILEGED_SIDS)
+            problems = audit_path_permissions(self.path, PRIVILEGED_SIDS | set(self._extra_full_sids))
             if problems:
                 raise CredentialStoreError(
                     "the credential store is not protected: " + "; ".join(problems),
@@ -365,7 +367,7 @@ class CredentialStore:
             }
             data = (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
             write_bytes_atomic(self.path, data)
-            harden_path(self.path)
+            harden_path(self.path, extra_full_sids=self._extra_full_sids)
             self._stamp = self._stat_stamp()
             self._loaded = True
             self.missing = False

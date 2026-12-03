@@ -114,9 +114,9 @@ class UiProcessManager:
         self._allow_foreground(process.pid)
 
     def _allow_foreground(self, pid: int) -> None:
-        import win32gui
+        import ctypes
 
         try:
-            win32gui.AllowSetForegroundWindow(int(pid))
+            ctypes.windll.user32.AllowSetForegroundWindow(int(pid))  # type: ignore[attr-defined]
         except Exception as exc:  # noqa: BLE001 - best effort
             self._log.debug("AllowSetForegroundWindow(%s): %s", pid, exc)

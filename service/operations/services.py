@@ -87,7 +87,7 @@ def _open_service(name: str, access: int) -> tuple[Any, Any]:
 
 
 def _query_state(win32service: Any, handle: Any) -> int:
-    return int(win32service.QueryServiceStatus(handle)["CurrentState"])
+    return int(win32service.QueryServiceStatusEx(handle)["CurrentState"])
 
 
 def _wait_for_state(win32service: Any, handle: Any, wanted: int) -> bool:
@@ -106,7 +106,7 @@ def _guard(name: str, ctx: OperationContext) -> None:
 
 def _check_type(win32service: Any, handle: Any) -> None:
     config = win32service.QueryServiceConfig(handle)
-    service_type = int(config[0])
+    service_type = int(config[0]) & 0xFF
     if service_type not in _WIN32_SERVICE_TYPES:
         raise ExecutionError("refusing to control a driver or non-Win32 service")
 

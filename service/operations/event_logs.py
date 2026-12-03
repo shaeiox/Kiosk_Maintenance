@@ -46,18 +46,24 @@ def _to_epoch(value: Any) -> float:
             return 0.0
 
 
-def _message(record: dict[str, Any], log_name: str) -> str:
+def _field(record: Any, name: str, default: Any = None) -> Any:
+    if isinstance(record, dict):
+        return record.get(name, default)
+    return getattr(record, name, default)
+
+
+def _message(record: Any, log_name: str) -> str:
     text = ""
     try:
         import win32evtlogutil
 
-        formatted = win32evtlogutil.FormatMessage(record, log_name)
+        formatted = win32evtlogutil.SafeFormatMessage(record, log_name)
         if isinstance(formatted, str):
             text = formatted
     except Exception:  # noqa: BLE001 - the provider message DLL may be missing
         text = ""
     if not text:
-        inserts = record.get("StringInserts") or []
+        inserts = _field(record, "StringInserts") or []
         text = " | ".join(str(item) for item in inserts if item)
     text = " ".join(text.split())
     if len(text) > MAX_MESSAGE_LENGTH:
@@ -100,11 +106,11 @@ def query(params: dict[str, Any], ctx: OperationContext) -> ActionResult:
                 break
             reached_cutoff = False
             for record in records:
-                generated = _to_epoch(record.get("TimeGenerated"))
+                generated = _to_epoch(_field(record, "TimeGenerated"))
                 if generated and generated < cutoff:
                     reached_cutoff = True
                     break
-                event_type = int(record.get("EventType", 0))
+                event_type = int(_field(record, "EventType", 0) or 0)
                 if wanted_type is not None and event_type != wanted_type:
                     continue
                 rows.append(
@@ -113,8 +119,8 @@ def query(params: dict[str, Any], ctx: OperationContext) -> ActionResult:
                         if generated
                         else "-",
                         "Level": _TYPE_NAMES.get(event_type, str(event_type)),
-                        "Source": record.get("SourceName", "-"),
-                        "Event ID": int(record.get("EventID", 0)) & 0xFFFF,
+                        "Source": _field(record, "SourceName", "-") or "-",
+                        "Event ID": int(_field(record, "EventID", 0) or 0) & 0xFFFF,
                         "Message": _message(record, log_name),
                     }
                 )

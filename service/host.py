@@ -48,14 +48,17 @@ class ServiceHost:
         clock: Callable[[], float] = time.monotonic,
         registry: ActionRegistry | None = None,
         data_dir: Path | None = None,
+        extra_full_sids: tuple[str, ...] = (),
     ) -> None:
         self.config = config
         self.data_dir = data_dir or paths.base_dir()
+        self._extra_full_sids = tuple(sid for sid in extra_full_sids if sid)
         self._clock = clock
         self.audit = audit or build_audit_logger(config.audit, self.data_dir / "logs")
         self.credential_store = CredentialStore(
             self.data_dir / "credentials.json",
             Argon2Params.from_config(config.auth),
+            extra_full_sids=self._extra_full_sids,
         )
         self.auth = AuthManager(self.credential_store, AuthPolicy.from_config(config.auth), clock=clock)
         self.sessions = SessionManager(config.session, self.audit, clock=clock)
@@ -90,27 +93,28 @@ class ServiceHost:
         user).
         """
 
-        problems = secure_data_directory(self.data_dir)
+        trusted = PRIVILEGED_SIDS | frozenset(self._extra_full_sids)
+        problems = secure_data_directory(self.data_dir, extra_full_sids=self._extra_full_sids)
         if problems:
             raise ConfigError("the data directory is not protected: " + "; ".join(problems))
         config_file = paths.config_path()
         if config_file.exists():
-            problems = audit_path_permissions(config_file, PRIVILEGED_SIDS, check_read=False)
+            problems = audit_path_permissions(config_file, trusted, check_read=False)
             if problems:
                 raise ConfigError(
                     "the configuration file is writable by untrusted accounts: " + "; ".join(problems)
                 )
         log_dir = self.data_dir / "logs"
         log_dir.mkdir(parents=True, exist_ok=True)
-        harden_path(log_dir, directory=True, inheritable=True)
-        problems = audit_path_permissions(log_dir, PRIVILEGED_SIDS, check_read=False)
+        harden_path(log_dir, directory=True, extra_full_sids=self._extra_full_sids, inheritable=True)
+        problems = audit_path_permissions(log_dir, trusted, check_read=False)
         if problems:
             raise ConfigError("the audit log directory is not protected: " + "; ".join(problems))
 
         extra = self.config.command.extra_commands_file
         if extra:
             try:
-                added = load_extra_commands(extra, self.registry)
+                added = load_extra_commands(extra, self.registry, trusted_sids=trusted)
                 self.audit.log(AuditEvent.SERVICE_STARTED, component="catalog", extra_commands=added)
             except ConfigError as exc:
                 self.audit.log(AuditEvent.SERVICE_ERROR, component="catalog", error=exc.message)

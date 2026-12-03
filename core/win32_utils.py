@@ -23,6 +23,7 @@ from core.models import PeerInfo
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 TOKEN_QUERY = 0x0008
 SE_FILE_OBJECT = 1
+SDDL_REVISION_1 = 1
 DACL_SECURITY_INFORMATION = 0x00000004
 OWNER_SECURITY_INFORMATION = 0x00000001
 PROTECTED_DACL_SECURITY_INFORMATION = 0x80000000
@@ -41,6 +42,7 @@ DELETE = 0x00010000
 READ_CONTROL = 0x00020000
 WRITE_DAC = 0x00040000
 WRITE_OWNER = 0x00080000
+FILE_ALL_ACCESS = 0x001F01FF
 GENERIC_ALL = 0x10000000
 GENERIC_WRITE = 0x40000000
 GENERIC_READ = 0x80000000
@@ -158,10 +160,7 @@ def security_attributes_from_sddl(sddl: str) -> object:
 
     _require_windows("security attributes")
     _, _, _, _, win32security = _pywin32()
-    convert = getattr(win32security, "ConvertStringSecurityDescriptorToSecurityDescriptor", None)
-    if convert is None:  # pragma: no cover - very old pywin32 builds
-        convert = win32security.GetSecurityDescriptorFromString
-    descriptor = convert(sddl)
+    descriptor = win32security.ConvertStringSecurityDescriptorToSecurityDescriptor(sddl, SDDL_REVISION_1)
     attributes = win32security.SECURITY_ATTRIBUTES()
     attributes.SECURITY_DESCRIPTOR = descriptor
     attributes.bInheritHandle = 0
@@ -201,11 +200,14 @@ def audit_path_permissions(
         )
     except Exception as exc:  # noqa: BLE001 - any failure means "cannot verify"
         return [f"cannot read the security descriptor ({exc})"]
-    dacl, present, _defaulted = win32security.GetSecurityDescriptorDacl(descriptor)
-    if not present or dacl is None:
+    if descriptor is None:
+        return ["the security descriptor is missing"]
+    dacl = descriptor.GetSecurityDescriptorDacl()
+    if dacl is None:
         return ["the DACL is missing or NULL (unrestricted access)"]
     try:
-        owner_sid = win32security.ConvertSidToStringSid(win32security.GetSecurityDescriptorOwner(descriptor))
+        owner = descriptor.GetSecurityDescriptorOwner()
+        owner_sid = win32security.ConvertSidToStringSid(owner) if owner is not None else ""
     except Exception:  # noqa: BLE001 - an unreadable owner is treated as unknown
         owner_sid = ""
     trusted = set(trusted_sids)
@@ -217,7 +219,7 @@ def audit_path_permissions(
         if ace_type != ACCESS_ALLOWED_ACE_TYPE:
             continue
         sid_string = win32security.ConvertSidToStringSid(sid)
-        if mask & GENERIC_ALL == GENERIC_ALL:
+        if (mask & GENERIC_ALL) == GENERIC_ALL or (mask & FILE_ALL_ACCESS) == FILE_ALL_ACCESS:
             full_control_holders.add(sid_string)
         if sid_string in trusted:
             continue
@@ -255,9 +257,10 @@ def harden_path(
     *,
     directory: bool = False,
     readable_sids: list[str] | None = None,
+    extra_full_sids: list[str] | tuple[str, ...] | None = None,
     inheritable: bool = False,
 ) -> None:
-    """Restrict ``path`` to SYSTEM/Administrators (plus optional read-only SIDs).
+    """Restrict ``path`` to SYSTEM/Administrators (plus optional extra SIDs).
 
     The DACL is *protected*: it does not inherit anything from the parent
     directory, which prevents a kiosk user from pre-creating a permissive
@@ -266,16 +269,22 @@ def harden_path(
 
     target = Path(path)
     readable_sids = readable_sids or []
+    extra_full = [sid for sid in (extra_full_sids or ()) if sid and sid not in PRIVILEGED_SIDS]
     if not is_windows():
         os.chmod(target, 0o700 if directory else 0o600)
         return
     _, _, _, _, win32security = _pywin32()
     inherit = "OICI" if (directory and inheritable) else ""
     entries = [(f"{inherit}FA", well_known_sid("SYSTEM")), (f"{inherit}FA", well_known_sid("ADMINISTRATORS"))]
+    for sid in extra_full:
+        entries.append((f"{inherit}FA", sid))
     for sid in readable_sids:
-        entries.append((f"{inherit}GRGX", sid))
-    descriptor = win32security.ConvertStringSecurityDescriptorToSecurityDescriptor(build_dacl_sddl(entries))
-    dacl, _present, _defaulted = win32security.GetSecurityDescriptorDacl(descriptor)
+        if sid not in PRIVILEGED_SIDS and sid not in extra_full:
+            entries.append((f"{inherit}GRGX", sid))
+    descriptor = win32security.ConvertStringSecurityDescriptorToSecurityDescriptor(
+        build_dacl_sddl(entries), SDDL_REVISION_1
+    )
+    dacl = descriptor.GetSecurityDescriptorDacl()
     win32security.SetNamedSecurityInfo(
         str(target),
         SE_FILE_OBJECT,
@@ -287,7 +296,12 @@ def harden_path(
     )
 
 
-def secure_data_directory(path: str | Path, readable_sids: list[str] | None = None) -> list[str]:
+def secure_data_directory(
+    path: str | Path,
+    readable_sids: list[str] | None = None,
+    *,
+    extra_full_sids: list[str] | tuple[str, ...] | None = None,
+) -> list[str]:
     """Create (if needed) and lock down the machine-wide data directory.
 
     Returns the list of permission problems that remain; an empty list means the
@@ -297,8 +311,15 @@ def secure_data_directory(path: str | Path, readable_sids: list[str] | None = No
     target = Path(path)
     if not target.exists():
         target.mkdir(parents=True, exist_ok=True)
-    harden_path(target, directory=True, readable_sids=readable_sids, inheritable=True)
-    return audit_path_permissions(target, set(PRIVILEGED_SIDS) | set(readable_sids or []), check_read=False)
+    harden_path(
+        target,
+        directory=True,
+        readable_sids=readable_sids,
+        extra_full_sids=extra_full_sids,
+        inheritable=True,
+    )
+    trusted = set(PRIVILEGED_SIDS) | set(readable_sids or []) | set(extra_full_sids or ())
+    return audit_path_permissions(target, trusted, check_read=False)
 
 
 # --------------------------------------------------------------------------- #
@@ -319,6 +340,17 @@ def process_sid(pid: int) -> str:
             win32api.CloseHandle(token)
     finally:
         win32api.CloseHandle(process)
+
+
+def current_process_sid() -> str:
+    """Return the current process's user SID on Windows, or ``""`` elsewhere."""
+
+    if not is_windows():
+        return ""
+    try:
+        return process_sid(os.getpid())
+    except Exception:  # noqa: BLE001
+        return ""
 
 
 def process_session_id(pid: int) -> int:

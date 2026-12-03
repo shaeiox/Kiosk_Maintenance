@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import getpass
+import os
 import signal
 import socket
 import sys
@@ -28,10 +29,12 @@ from typing import Any
 if __package__ in (None, ""):  # pragma: no cover - direct script execution
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from core import paths
 from core.config import load_config
 from core.exceptions import ConfigError, CredentialStoreError
 from core.models import Role
 from core.transport import SocketStream
+from core.win32_utils import current_process_sid, secure_data_directory
 from service.host import ServiceHost
 from service.ipc_server import ConnectionHandler
 
@@ -110,10 +113,17 @@ class DevIpcServer:
 
 
 def create_admin(host: ServiceHost, username: str, password: str | None = None) -> None:
-    secret = password or getpass.getpass(f"Password for {username}: ")
+    secret = password or getpass.getpass(f"Password for {username} (min 12 chars): ")
     try:
-        host.credential_store.add_user(username, secret, Role.ADMIN)
-        print(f"created administrator {username!r}")
+        existing = host.credential_store.get(username)
+        if existing is None:
+            host.credential_store.add_user(username, secret, Role.ADMIN)
+            print(f"created administrator {username!r}")
+        else:
+            host.credential_store.set_role(username, Role.ADMIN)
+            host.credential_store.set_disabled(username, False)
+            host.credential_store.set_password(username, secret)
+            print(f"updated administrator {username!r}")
     except CredentialStoreError as exc:
         print(f"cannot create the administrator: {exc}", file=sys.stderr)
         raise SystemExit(1) from exc
@@ -122,6 +132,12 @@ def create_admin(host: ServiceHost, username: str, password: str | None = None) 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="dev-service", description=__doc__)
     parser.add_argument("--config", type=Path, default=None)
+    parser.add_argument(
+        "--data-dir",
+        type=Path,
+        default=None,
+        help="development data directory (defaults to .dev_data in the project root)",
+    )
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--create-admin", metavar="USER", default=None)
@@ -131,17 +147,30 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _resolve_dev_data_dir(explicit: Path | None) -> Path:
+    if explicit is not None:
+        return explicit
+    if os.environ.get("KIOSK_MAINTENANCE_HOME"):
+        return paths.base_dir()
+    return paths.project_root() / ".dev_data"
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     if args.host not in LOOPBACK_HOSTS:
         print("error: the development server only binds to loopback addresses", file=sys.stderr)
         return 2
+    data_dir = _resolve_dev_data_dir(args.data_dir)
+    cfg_path = args.config if args.config is not None else data_dir / "config.json"
     try:
-        config = load_config(args.config)
+        config = load_config(cfg_path)
     except ConfigError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
-    host = ServiceHost(config)
+    dev_sid = current_process_sid()
+    extra_sids = (dev_sid,) if dev_sid else ()
+    secure_data_directory(data_dir, extra_full_sids=extra_sids)
+    host = ServiceHost(config, data_dir=data_dir, extra_full_sids=extra_sids)
     if args.create_admin:
         create_admin(host, args.create_admin, args.password)
     server = DevIpcServer(host, (args.host, args.port))

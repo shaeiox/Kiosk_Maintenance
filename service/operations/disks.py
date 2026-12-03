@@ -20,7 +20,7 @@ def _volume_label(mount: str) -> tuple[str, str]:
     import win32api
 
     try:
-        _root, label, _serial, _max_component, flags, filesystem = win32api.GetVolumeInformation(mount)
+        label, _serial, _max_component, flags, filesystem = win32api.GetVolumeInformation(mount)
     except (pywintypes.error, OSError):
         return "", ""
     return label or "", filesystem or ((flags and "NTFS") or "")

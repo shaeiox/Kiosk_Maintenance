@@ -63,7 +63,7 @@ class MaintenanceService(_ServiceFramework):  # type: ignore[misc, valid-type]
         servicemanager.LogMsg(
             servicemanager.EVENTLOG_INFORMATION_TYPE,
             0xF000,
-            f"{SERVICE_DISPLAY_NAME} is starting.",
+            (f"{SERVICE_DISPLAY_NAME} is starting.",),
         )
         try:
             self._host = ServiceHost.from_config_file()
@@ -75,7 +75,7 @@ class MaintenanceService(_ServiceFramework):  # type: ignore[misc, valid-type]
         servicemanager.LogMsg(
             servicemanager.EVENTLOG_INFORMATION_TYPE,
             0xF001,
-            f"{SERVICE_DISPLAY_NAME} is running.",
+            (f"{SERVICE_DISPLAY_NAME} is running.",),
         )
         win32event.WaitForSingleObject(self._stop_event, win32event.INFINITE)
         self._shutdown()
@@ -94,7 +94,7 @@ class MaintenanceService(_ServiceFramework):  # type: ignore[misc, valid-type]
         servicemanager.LogMsg(
             servicemanager.EVENTLOG_INFORMATION_TYPE,
             0xF002,
-            f"{SERVICE_DISPLAY_NAME} has stopped.",
+            (f"{SERVICE_DISPLAY_NAME} has stopped.",),
         )
 
 

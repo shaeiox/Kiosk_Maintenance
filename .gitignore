@@ -17,6 +17,7 @@ build/
 dist/
 
 # Local runtime data (never commit credentials, logs or configuration)
+.dev_data/
 *.log
 credentials.json
 config.json
