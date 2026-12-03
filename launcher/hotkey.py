@@ -34,6 +34,7 @@ ERROR_HOTKEY_ALREADY_REGISTERED = 1409
 _MODIFIER_FLAGS = {"ctrl": MOD_CONTROL, "alt": MOD_ALT, "shift": MOD_SHIFT, "win": MOD_WIN}
 _MODIFIER_ALIASES = {"control": "ctrl", "ctl": "ctrl", "windows": "win", "super": "win"}
 _NAMED_KEYS = {
+    "BACKSPACE": 0x08,  # VK_BACK (distinct from VK_DELETE)
     "SPACE": 0x20,
     "TAB": 0x09,
     "ENTER": 0x0D,

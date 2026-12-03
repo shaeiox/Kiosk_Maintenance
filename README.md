@@ -65,6 +65,48 @@ The **Command Console** tab contains a resizable side-by-side layout:
 - Logout is attempted for at most 500 ms on Exit; the connection is then closed and credentials wiped without waiting for a blocked request. The service detects the disconnect and revokes the session, cancelling an active console process. Late login/status results cannot reopen a window. Background UI workers do not keep Python alive after the Qt event loop ends.
 - **Logout** returns to the Login page instead. The kiosk application, Windows service and hotkey launcher are intentionally **not** stopped by Exit: `Ctrl+Alt+M` can reopen Maintenance Mode later.
 
+### Changing the global shortcut
+
+The launcher reads `launcher.hotkey` once at startup. The default remains
+`Ctrl+Alt+M`; `Ctrl+Alt+Backspace` is also supported (`VK_BACK`, `0x08`, **not**
+Delete). Change only the `hotkey` property in the configuration passed to the
+launcher with `--config`, preserving `ui_command` and all other settings. With
+the separate kiosk client configuration, this is normally
+`C:\Program Files\KioskMaintenance\client.config.json`. For the development
+setup it can instead be `.dev_data\hotkey\config.json`. Editing
+`packaging/config.example.json` alone does not change an installed launcher.
+
+For an existing client configuration, run this in an elevated PowerShell on the
+kiosk VM (the file contains settings, not maintenance passwords):
+
+```powershell
+$path = "$env:ProgramFiles\KioskMaintenance\client.config.json"
+$config = Get-Content -LiteralPath $path -Raw -Encoding UTF8 -ErrorAction Stop |
+    ConvertFrom-Json -ErrorAction Stop
+$config.launcher.hotkey = "Ctrl+Alt+Backspace"
+$json = $config | ConvertTo-Json -Depth 20
+[System.IO.File]::WriteAllText($path, $json, [System.Text.UTF8Encoding]::new($false))
+
+# Restart the configured task while the kiosk user is logged in.
+Stop-ScheduledTask -TaskName "KioskMaintenanceLauncher"
+Start-ScheduledTask -TaskName "KioskMaintenanceLauncher"
+```
+
+An older packaged launcher that does not recognize `Backspace` must first be
+rebuilt from updated source and redeployed as part of the release bundle; a
+configuration change cannot add the key to an old EXE. If you rerun `install.ps1`,
+reapply any custom task `--config` argument, because the installer recreates its
+action. A manually started launcher must be stopped and restarted with the same
+`--config` argument instead of restarting the task. Neither a service restart
+nor a Winlogon/`applyAPP.ps1` change is needed solely for changing the shortcut.
+
+In the kiosk user's `%LOCALAPPDATA%\KioskMaintenance\logs\launcher.log`, look for
+`hotkey Ctrl+Alt+BACKSPACE registered`. An `already registered` error indicates
+another application owns the combination. Test with keyboard focus inside the
+VM so the virtualization host does not intercept it. Actual global-hotkey
+registration must be verified on Windows; automated tests check configuration,
+virtual-key mapping and the registration call using Win32 test doubles.
+
 ---
 
 ## Repository Structure
