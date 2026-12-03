@@ -1,0 +1,28 @@
+{
+  "version": 1,
+  "commands": [
+    {
+      "id": "console.cmd.arp_table",
+      "category": "console",
+      "title": "ARP cache (arp -a)",
+      "description": "Display the IPv4 ARP neighbour table.",
+      "privilege": "read",
+      "shell": "cmd",
+      "argv": [
+        "arp.exe",
+        "-a"
+      ],
+      "timeout": 15
+    },
+    {
+      "id": "console.ps.firewall_profiles",
+      "category": "console",
+      "title": "Windows Firewall profiles",
+      "description": "Inspect Domain, Private and Public firewall profile states.",
+      "privilege": "read",
+      "shell": "powershell",
+      "script": "Get-NetFirewallProfile | Select-Object Name, Enabled, DefaultInboundAction, DefaultOutboundAction | Format-Table -AutoSize",
+      "timeout": 30
+    }
+  ]
+}

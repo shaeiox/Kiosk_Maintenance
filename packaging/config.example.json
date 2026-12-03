@@ -1,0 +1,52 @@
+{
+  "service": {
+    "pipe_name": "KioskMaintenance",
+    "allowed_accounts": [
+      ".\\KioskUser"
+    ],
+    "max_connections": 4,
+    "max_concurrent_commands": 2
+  },
+  "auth": {
+    "argon2_time_cost": 3,
+    "argon2_memory_cost": 65536,
+    "argon2_parallelism": 4,
+    "argon2_hash_len": 32,
+    "argon2_salt_len": 16,
+    "max_failed_attempts": 5,
+    "lockout_seconds": 300,
+    "max_lockout_seconds": 3600,
+    "challenge_ttl_seconds": 60,
+    "max_pending_challenges": 256
+  },
+  "session": {
+    "idle_timeout_seconds": 600,
+    "max_lifetime_seconds": 28800,
+    "elevation_window_seconds": 300,
+    "max_sessions": 1,
+    "reaper_interval_seconds": 5.0
+  },
+  "command": {
+    "default_timeout_seconds": 30,
+    "max_timeout_seconds": 300,
+    "max_output_bytes": 262144,
+    "extra_commands_file": ""
+  },
+  "audit": {
+    "log_file": "audit.log",
+    "max_bytes": 5000000,
+    "backup_count": 5,
+    "windows_event_log": true,
+    "event_source": "KioskMaintenance"
+  },
+  "launcher": {
+    "hotkey": "Ctrl+Alt+M",
+    "ui_command": [],
+    "retry_interval_seconds": 30
+  },
+  "ui": {
+    "session_poll_seconds": 10,
+    "read_timeout_seconds": 60.0,
+    "restore_focus_title": ""
+  }
+}

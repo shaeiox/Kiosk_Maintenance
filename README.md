@@ -1,1 +1,140 @@
-# Kiosk_Maintenance
+# Windows Maintenance Mode (`Kiosk_Maintenance`)
+
+Secure, least-privilege **Maintenance Mode (v1.0)** for **Windows 10 Enterprise** kiosk devices running a custom Winlogon shell in place of `Explorer.exe`.
+
+Authorized technicians press **`Ctrl + Alt + M`** inside the kiosk session, authenticate with dedicated maintenance credentials (independent of Windows accounts), and perform controlled diagnostics and administrative tasks without exposing a Windows desktop, elevating the UI, or modifying Winlogon / `Ctrl+Alt+Del` (SAS) / Credential Providers.
+
+---
+
+## Core Architectural Principle
+
+> **Separation of UI, Authentication, Privilege Management, and Command Execution.**
+
+| Executable | Context & Privilege | Responsibility |
+|---|---|---|
+| `KioskMaintenanceLauncher.exe` (`launcher/main.py`) | Kiosk user session (**unprivileged**, no GUI toolkit) | Registers global hotkey `Ctrl+Alt+M` via `RegisterHotKey` (`MOD_NOREPEAT`), enforces single instance via `Local\` mutex, launches or activates the UI, and keeps working after the UI exits. |
+| `KioskMaintenanceUI.exe` (`ui/app.py`) | Kiosk user session (**unprivileged**, PySide6 dark fullscreen) | Renders Login screen and 8-section Maintenance Dashboard; derives Argon2id keys client-side and wipes secrets immediately; never executes administrative operations directly. |
+| `KioskMaintenanceService.exe` (`service/service.py`) | Session 0 Windows Service (`LocalSystem`) | Owns `credentials.json`, challenge-response authentication, brute-force lockout, connection-bound sessions, step-up elevation, strict allow-listed command execution, and tamper-evident audit logging over a restricted Named Pipe. |
+| `KioskMaintenanceAdmin.exe` (`tools/admin_cli.py`) | Elevated administrator CLI (local / WinRM / SSH) | Provisions credentials (`user add/password/role/disable/remove`), initialises/validates `config.json`, verifies the cryptographic audit chain (`audit verify`), and runs installation health checks (`doctor`). |
+
+### Explicit Non-Goals (Never Modified)
+- Does **not** replace or intercept Windows Secure Attention Sequence (`Ctrl+Alt+Del`) or Secure Desktop.
+- Does **not** implement or register a Windows Credential Provider or touch system DLLs.
+- Does **not** modify `HKLM\...\Winlogon\Shell` or depend on `Explorer.exe`.
+- Is **not** an arbitrary command execution endpoint: free-form shell strings are never accepted over IPC.
+
+---
+
+## Security Highlights
+
+1. **Zero-Password IPC (Argon2id + HMAC-SHA256 Challenge-Response)**
+   - Passwords are never stored in `config.json`, never written to logs, and **never sent over the Named Pipe**.
+   - `auth.challenge` returns a single-use `challenge_id` (60 s TTL), a 32-byte server nonce, the user's salt (or a deterministic HMAC-derived salt for unknown users to prevent account enumeration), and Argon2id parameters (`m=64 MiB, t=3, p=4`).
+   - The client derives `K = Argon2id(password, salt, params)` and sends `HMAC-SHA256(K, "KioskMaintenance-auth-v1" | username | server_nonce | client_nonce)`. Failed attempts trigger exponential lockout (`300 s` doubling up to `3600 s`).
+2. **Hardened Named Pipe IPC (`\\.\pipe\KioskMaintenance`)**
+   - Protected DACL granting `SYSTEM` + `Administrators` full control and explicitly configured `allowed_accounts` read/write (`PIPE_REJECT_REMOTE_CLIENTS` enabled).
+   - Client verifies the pipe server PID runs as `LocalSystem` before transmitting any frame.
+   - Framed JSON v1 (`1 MiB` max frame) with strictly monotonic per-connection `seq`, unique request `id` replay cache, and rate limiting.
+3. **Session & Step-Up Privilege Control**
+   - Sessions keep only `SHA-256(token)` in memory, bind strictly to `connection_id` (immediately revoked if the pipe disconnects or the UI crashes), and enforce idle (`600 s`) and lifetime (`8 h`) timeouts.
+   - Roles (`operator` vs `admin`) and action tiers (`read`, `standard`, `privileged`). Every `privileged` operation requires `admin` role, a fresh step-up password re-verification (`auth.elevate`, `300 s` window), and explicit confirmation (`confirm=True`).
+4. **Allow-Listed Execution & Process/Kiosk Safety**
+   - 42 built-in actions across 8 dashboard categories (`System Information`, `Network Diagnostics`, `Service Management`, `Process Management`, `Disk Information`, `Event Logs`, `Command Console`, `Power Management`).
+   - `cmd` templates execute fixed `System32` `.exe` argument vectors without `cmd.exe /c`; `powershell` templates execute constant scripts receiving validated parameters solely via `$env:MM_PARAM_*` environment variables.
+   - Process termination refuses system processes (`lsass.exe`, `winlogon.exe`, `csrss.exe`, PID ≤ 4), Maintenance Mode binaries, and the configured Winlogon kiosk shell executable.
+5. **Tamper-Evident Audit Trail**
+   - Append-only SHA-256 hash-chained JSONL (`%ProgramData%\KioskMaintenance\logs\audit.log`) with size rotation, automatic secret redaction, and Windows Event Log mirroring (`Application` source `KioskMaintenance`, Event IDs `1000–1301`).
+
+---
+
+## Repository Structure
+
+```text
+├── core/               # Config schema, protocol framing, models, error codes, Win32 ACL/pipe helpers
+├── authentication/     # Argon2id credential store & challenge-response AuthManager
+├── audit/              # SHA-256 hash-chained JSONL audit logger + Windows Event Log mirror
+├── service/            # Windows Service, NamedPipeServer, SessionManager, Catalog, CommandManager
+│   └── operations/     # Native & template handlers (system, network, services, processes, disks, logs, power)
+├── client/             # Named pipe / loopback transport & IpcClient
+├── launcher/           # Global hotkey daemon (Ctrl+Alt+M) & single-instance UI launcher
+├── ui/                 # PySide6 fullscreen LoginWindow, 8-panel DashboardWindow & dark theme
+│   └── components/     # Reusable tables, parameter forms, elevation dialog & section panels
+├── tools/              # Administrative CLI (admin_cli.py) & loopback dev server (dev_service.py)
+├── packaging/          # PyInstaller spec, build.ps1, install.ps1, uninstall.ps1, recovery.ps1, examples
+└── tests/              # End-to-end IPC, auth/lockout, audit chain, session, catalog, CLI & offscreen UI tests
+```
+
+---
+
+## Development & Testing
+
+```bash
+python3 -m venv .venv
+.venv/bin/pip install -r requirements-dev.txt
+
+# Lint & formatting checks
+.venv/bin/python -m ruff format --check .
+.venv/bin/python -m ruff check .
+
+# Run full automated test suite
+.venv/bin/python -m pytest -v
+```
+
+To exercise the UI against a local loopback service on a development workstation:
+
+```bash
+# Terminal 1: start loopback development service and bootstrap an admin user
+.venv/bin/python -m tools.dev_service --create-admin admin
+
+# Terminal 2: launch UI connected to the loopback development service
+.venv/bin/python -m ui.app --connect 127.0.0.1:8765
+```
+
+---
+
+## Production Packaging & Deployment (Windows 10 Enterprise)
+
+### 1. Build Release Bundle (Python 3.12 on Windows)
+
+```powershell
+pip install -r requirements-build.txt
+.\packaging\build.ps1
+```
+
+Produces self-contained `dist\KioskMaintenance\` containing `KioskMaintenanceService.exe`, `KioskMaintenanceLauncher.exe`, `KioskMaintenanceUI.exe`, `KioskMaintenanceAdmin.exe`, and deployment scripts.
+
+### 2. Install on Kiosk Target (Elevated PowerShell)
+
+```powershell
+.\install.ps1 -KioskAccount ".\KioskUser" -BootstrapAdmin "admin"
+```
+
+`install.ps1`:
+- Installs binaries into `C:\Program Files\KioskMaintenance` with locked ACLs (`SYSTEM` + `Administrators` full, `Users` read/execute).
+- Initialises `C:\ProgramData\KioskMaintenance` (`SYSTEM` + `Administrators` only) and grants `.\KioskUser` Named Pipe access in `config.json`.
+- Installs and starts the `KioskMaintenance` Windows Service with automatic crash-restart recovery (`sc.exe failure`).
+- Registers a `Limited` (non-elevated) `AtLogOn` Scheduled Task `KioskMaintenanceLauncher` for `.\KioskUser` — **works reliably without `Explorer.exe`** when a custom Winlogon shell is active.
+
+### 3. Ongoing Credential, Config & Audit Operations
+
+```powershell
+KioskMaintenanceAdmin.exe user list
+KioskMaintenanceAdmin.exe user add tech01 --role operator
+KioskMaintenanceAdmin.exe user password admin
+KioskMaintenanceAdmin.exe audit verify
+KioskMaintenanceAdmin.exe doctor
+```
+
+### 4. Break-Glass Recovery & Uninstallation
+
+Operable out-of-band (WinRM, SSH, fleet agent, or local admin console) without touching the kiosk shell:
+
+```powershell
+.\recovery.ps1 -Action Status
+.\recovery.ps1 -Action ResetLockout
+.\recovery.ps1 -Action ResetAdminPassword -Username admin
+.\recovery.ps1 -Action DisableMaintenance
+
+# Clean uninstall (preserves C:\ProgramData\KioskMaintenance audit logs unless -PurgeData is passed)
+.\uninstall.ps1
+```

@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# Tooling caches
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# PyInstaller output
+build/
+dist/
+
+# Local runtime data (never commit credentials, logs or configuration)
+*.log
+credentials.json
+config.json
+commands.json

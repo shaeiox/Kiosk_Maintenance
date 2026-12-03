@@ -1,0 +1,65 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "kiosk-maintenance"
+version = "1.0.0"
+description = "Windows Maintenance Mode for kiosk devices: hotkey, dedicated authentication, maintenance dashboard and a privileged Windows service."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "Proprietary" }
+dependencies = [
+    "PySide6>=6.6,<7",
+    "argon2-cffi>=23.1",
+    "psutil>=5.9",
+    "pywin32>=306; sys_platform == 'win32'",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=7.4",
+    "ruff>=0.5",
+]
+build = [
+    "pyinstaller>=6.0; sys_platform == 'win32'",
+]
+
+[tool.setuptools]
+packages = [
+    "audit",
+    "authentication",
+    "client",
+    "core",
+    "launcher",
+    "service",
+    "service.operations",
+    "tools",
+    "ui",
+    "ui.components",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+addopts = "-q"
+filterwarnings = ["error::DeprecationWarning:core.*", "error::DeprecationWarning:authentication.*"]
+
+[tool.ruff]
+line-length = 110
+target-version = "py311"
+extend-exclude = [".venv", "build", "dist"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "SIM", "C4", "S", "BLE", "RUF"]
+ignore = [
+    "S110",    # best-effort cleanup paths deliberately swallow Win32 errors
+    "S112",    # best-effort enumeration loops skip entries they cannot read
+    "SIM105",  # contextlib.suppress is not always clearer than try/except
+    "RUF012",  # frozen dataclass defaults are immutable in practice
+    "UP042",   # str+Enum is explicit and keeps .value semantics obvious
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S101", "S105", "S106"]
+"packaging/*" = ["S603"]
