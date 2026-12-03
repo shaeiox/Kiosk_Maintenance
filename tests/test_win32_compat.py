@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -13,15 +14,35 @@ from core.config import AppConfig
 from service.operations import disks, event_logs, services
 from service.operations.base import OperationContext
 
+# Real Windows SDDL DACL grammar: ace_flags (slot 2) is separate from rights (slot 3).
+_VALID_DACL_SDDL_RE = re.compile(r"^D:P(\(A;(?:OICI)?;(?:FA|GA|GRGW|GRGX);;;S-1-[0-9-]+\))+$")
+_ACE_RE = re.compile(r"\(A;(OICI)?;(FA|GA|GRGW|GRGX);;;(S-1-[0-9-]+)\)")
+
+_RIGHTS_MAP = {
+    "FA": win32_utils.FILE_ALL_ACCESS,
+    "GA": win32_utils.GENERIC_ALL,
+    "GRGW": win32_utils.GENERIC_READ | win32_utils.GENERIC_WRITE,
+    "GRGX": win32_utils.GENERIC_READ | 0x20000000,
+}
+
+
+def _to_signed_32(value: int) -> int:
+    """Mimic pywin32 Py_BuildValue('(ll)lN', ...) signed 32-bit C long on Win64."""
+
+    value &= 0xFFFFFFFF
+    return value - 0x100000000 if value & 0x80000000 else value
+
 
 class FakePyACL:
-    def __init__(self, aces: list[tuple[int, int, int, str]]) -> None:
+    """Matches pywin32 PyACL.GetAce(i) -> ((ace_type, ace_flags), signed_mask, sid)."""
+
+    def __init__(self, aces: list[tuple[tuple[int, int], int, str]]) -> None:
         self._aces = aces
 
     def GetAceCount(self) -> int:
         return len(self._aces)
 
-    def GetAce(self, index: int) -> tuple[int, int, int, str]:
+    def GetAce(self, index: int) -> tuple[tuple[int, int], int, str]:
         return self._aces[index]
 
 
@@ -47,14 +68,14 @@ def _fake_win32security(current_sd: dict[str, FakeSecurityDescriptor]) -> Any:
 
     def convert_sddl(sddl: str, revision: int) -> FakeSecurityDescriptor:
         assert revision == win32_utils.SDDL_REVISION_1
+        if not _VALID_DACL_SDDL_RE.match(sddl):
+            raise ValueError(f"WinError 1336 invalid SDDL ACL syntax: {sddl!r}")
         recorded["sddl"] = sddl
-        aces: list[tuple[int, int, int, str]] = []
-        if "S-1-5-18" in sddl:
-            aces.append((0, 0, win32_utils.FILE_ALL_ACCESS, "S-1-5-18"))
-        if "S-1-5-32-544" in sddl:
-            aces.append((0, 0, win32_utils.FILE_ALL_ACCESS, "S-1-5-32-544"))
-        if "S-1-5-21-99-1001" in sddl:
-            aces.append((0, 0, win32_utils.FILE_ALL_ACCESS, "S-1-5-21-99-1001"))
+        aces: list[tuple[tuple[int, int], int, str]] = []
+        for flags_str, rights_str, sid in _ACE_RE.findall(sddl):
+            ace_flags = 0x3 if flags_str == "OICI" else 0
+            mask = _to_signed_32(_RIGHTS_MAP[rights_str])
+            aces.append(((0, ace_flags), mask, sid))
         return FakeSecurityDescriptor(FakePyACL(aces))
 
     def set_named_security_info(
@@ -62,7 +83,7 @@ def _fake_win32security(current_sd: dict[str, FakeSecurityDescriptor]) -> Any:
     ) -> None:
         current_sd["sd"] = FakeSecurityDescriptor(dacl)
 
-    ns = SimpleNamespace(
+    return SimpleNamespace(
         GetNamedSecurityInfo=get_named_security_info,
         SetNamedSecurityInfo=set_named_security_info,
         ConvertStringSecurityDescriptorToSecurityDescriptor=convert_sddl,
@@ -72,12 +93,12 @@ def _fake_win32security(current_sd: dict[str, FakeSecurityDescriptor]) -> Any:
         SECURITY_ATTRIBUTES=lambda: SimpleNamespace(SECURITY_DESCRIPTOR=None, bInheritHandle=0),
         recorded=recorded,
     )
-    return ns
 
 
-def test_win32_dacl_methods_sddl_revision_and_file_all_access(
+def test_win32_sddl_directory_inheritance_getace_3tuple_and_signed_masks(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    data_dir = tmp_path / "dev_data"
     target = tmp_path / "credentials.json"
     target.write_text("{}", encoding="utf-8")
 
@@ -86,27 +107,35 @@ def test_win32_dacl_methods_sddl_revision_and_file_all_access(
     monkeypatch.setattr(win32_utils, "is_windows", lambda: True)
     monkeypatch.setattr(win32_utils, "_pywin32", lambda: (None, None, None, None, fake_sec))
 
-    # Harden with dev user extra SID -> FA (FILE_ALL_ACCESS) satisfies full-control check
     dev_sid = "S-1-5-21-99-1001"
-    win32_utils.harden_path(target, extra_full_sids=(dev_sid,))
-    assert "S-1-5-21-99-1001" in fake_sec.recorded["sddl"]
+    # Directory hardening uses (A;OICI;FA;;;SID) — regression test for WinError 1336
+    dir_problems = win32_utils.secure_data_directory(data_dir, extra_full_sids=(dev_sid,))
+    assert dir_problems == []
+    assert "(A;OICI;FA;;;S-1-5-18)" in fake_sec.recorded["sddl"]
+    assert "(A;OICI;FA;;;S-1-5-21-99-1001)" in fake_sec.recorded["sddl"]
 
-    problems = win32_utils.audit_path_permissions(target, win32_utils.PRIVILEGED_SIDS | {dev_sid})
-    assert problems == []
+    # File hardening uses (A;;FA;;;SID) and readable SIDs with signed 32-bit GENERIC_READ (0x80000000)
+    kiosk_sid = "S-1-5-21-99-2002"
+    win32_utils.harden_path(target, readable_sids=[kiosk_sid], extra_full_sids=(dev_sid,))
+    assert "(A;;FA;;;S-1-5-18)" in fake_sec.recorded["sddl"]
+    assert "(A;;GRGX;;;S-1-5-21-99-2002)" in fake_sec.recorded["sddl"]
 
-    # Without dev_sid in trusted set, audit_path_permissions flags the extra account
-    untrusted_problems = win32_utils.audit_path_permissions(target, win32_utils.PRIVILEGED_SIDS)
-    assert len(untrusted_problems) == 1
+    # Untrusted reader with GENERIC_READ (negative signed 32-bit long) is caught when check_read=True
+    read_problems = win32_utils.audit_path_permissions(
+        target, win32_utils.PRIVILEGED_SIDS | {dev_sid}, check_read=True
+    )
+    assert len(read_problems) == 1
+    assert "read access" in read_problems[0]
 
-    # security_attributes_from_sddl passes SDDL_REVISION_1 (2 args)
-    sa = win32_utils.security_attributes_from_sddl("D:P(A;;GA;;;S-1-5-18)")
+    # Named pipe SDDL uses (A;;GA;;;...) and (A;;GRGW;;;...)
+    pipe_str = win32_utils.pipe_sddl([kiosk_sid])
+    sa = win32_utils.security_attributes_from_sddl(pipe_str)
     assert sa.bInheritHandle == 0  # type: ignore[attr-defined]
 
 
 def test_win32_volume_service_and_eventlog_tuple_and_object_contracts(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # 1. GetVolumeInformation returns a 5-tuple (label, serial, max_comp, flags, fs)
     fake_win32api = SimpleNamespace(GetVolumeInformation=lambda _m: ("OSDisk", 12345, 255, 0x1, "NTFS"))
     fake_pywintypes = SimpleNamespace(error=OSError)
     monkeypatch.setattr(disks, "os", SimpleNamespace(name="nt"))
@@ -114,11 +143,9 @@ def test_win32_volume_service_and_eventlog_tuple_and_object_contracts(
     monkeypatch.setitem(__import__("sys").modules, "pywintypes", fake_pywintypes)
     assert disks._volume_label("C:\\") == ("OSDisk", "NTFS")
 
-    # 2. _query_state reads CurrentState from QueryServiceStatusEx dict
     fake_svc = SimpleNamespace(QueryServiceStatusEx=lambda _h: {"CurrentState": 4})
     assert services._query_state(fake_svc, object()) == 4
 
-    # 3. Event logs read attributes from PyEVENTLOGRECORD objects (not dicts)
     rec = SimpleNamespace(
         TimeGenerated=1_900_000_000.0,
         EventType=1,

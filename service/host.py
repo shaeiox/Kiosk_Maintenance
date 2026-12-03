@@ -9,6 +9,7 @@ build exactly the same object graph as the Windows service.
 from __future__ import annotations
 
 import contextlib
+import os
 import threading
 import time
 from collections.abc import Callable
@@ -97,7 +98,8 @@ class ServiceHost:
         problems = secure_data_directory(self.data_dir, extra_full_sids=self._extra_full_sids)
         if problems:
             raise ConfigError("the data directory is not protected: " + "; ".join(problems))
-        config_file = paths.config_path()
+        env_cfg = os.environ.get(paths.ENV_CONFIG)
+        config_file = Path(env_cfg) if env_cfg else self.data_dir / "config.json"
         if config_file.exists():
             problems = audit_path_permissions(config_file, trusted, check_read=False)
             if problems:

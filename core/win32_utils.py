@@ -131,17 +131,24 @@ def lookup_sid_account(sid_string: str) -> str:
     return f"{domain}\\{name}" if domain else name
 
 
-def build_dacl_sddl(entries: list[tuple[str, str]]) -> str:
-    """Build a protected DACL from ``(rights, sid)`` pairs.
+def build_dacl_sddl(entries: list[tuple[str, str] | tuple[str, str, str]]) -> str:
+    """Build a protected DACL from ``(rights, sid)`` or ``(ace_flags, rights, sid)`` tuples.
 
-    ``rights`` uses SDDL rights letters, for example ``GA`` (generic all) or
-    ``GRGW`` (generic read + generic write).
+    In SDDL each ACE is ``(ace_type;ace_flags;rights;obj_guid;inherit_guid;sid)``:
+    inheritance flags such as ``OICI`` belong in ``ace_flags`` (slot 2), whereas
+    access masks such as ``FA``, ``GA`` or ``GRGW`` belong in ``rights`` (slot 3).
     """
 
     if not entries:
         raise ValueError("a DACL needs at least one entry")
-    aces = "".join(f"(A;;{rights};;;{sid})" for rights, sid in entries)
-    return f"D:P{aces}"
+    parts: list[str] = []
+    for item in entries:
+        if len(item) == 2:
+            ace_flags, rights, sid = "", item[0], item[1]
+        else:
+            ace_flags, rights, sid = item[0], item[1], item[2]
+        parts.append(f"(A;{ace_flags};{rights};;;{sid})")
+    return "D:P" + "".join(parts)
 
 
 def pipe_sddl(allowed_sids: list[str]) -> str:
@@ -215,9 +222,11 @@ def audit_path_permissions(
         trusted.add(owner_sid)
     full_control_holders: set[str] = set()
     for index in range(dacl.GetAceCount()):
-        ace_type, _ace_flags, mask, sid = dacl.GetAce(index)
+        ace = dacl.GetAce(index)
+        (ace_type, _ace_flags), raw_mask, sid = ace[0], ace[1], ace[-1]
         if ace_type != ACCESS_ALLOWED_ACE_TYPE:
             continue
+        mask = int(raw_mask) & 0xFFFFFFFF
         sid_string = win32security.ConvertSidToStringSid(sid)
         if (mask & GENERIC_ALL) == GENERIC_ALL or (mask & FILE_ALL_ACCESS) == FILE_ALL_ACCESS:
             full_control_holders.add(sid_string)
@@ -275,12 +284,15 @@ def harden_path(
         return
     _, _, _, _, win32security = _pywin32()
     inherit = "OICI" if (directory and inheritable) else ""
-    entries = [(f"{inherit}FA", well_known_sid("SYSTEM")), (f"{inherit}FA", well_known_sid("ADMINISTRATORS"))]
+    entries: list[tuple[str, str] | tuple[str, str, str]] = [
+        (inherit, "FA", well_known_sid("SYSTEM")),
+        (inherit, "FA", well_known_sid("ADMINISTRATORS")),
+    ]
     for sid in extra_full:
-        entries.append((f"{inherit}FA", sid))
+        entries.append((inherit, "FA", sid))
     for sid in readable_sids:
         if sid not in PRIVILEGED_SIDS and sid not in extra_full:
-            entries.append((f"{inherit}GRGX", sid))
+            entries.append((inherit, "GRGX", sid))
     descriptor = win32security.ConvertStringSecurityDescriptorToSecurityDescriptor(
         build_dacl_sddl(entries), SDDL_REVISION_1
     )

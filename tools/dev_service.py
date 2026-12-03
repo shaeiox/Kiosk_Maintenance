@@ -34,7 +34,7 @@ from core.config import load_config
 from core.exceptions import ConfigError, CredentialStoreError
 from core.models import Role
 from core.transport import SocketStream
-from core.win32_utils import current_process_sid, secure_data_directory
+from core.win32_utils import current_process_sid, is_windows, secure_data_directory
 from service.host import ServiceHost
 from service.ipc_server import ConnectionHandler
 
@@ -152,6 +152,8 @@ def _resolve_dev_data_dir(explicit: Path | None) -> Path:
         return explicit
     if os.environ.get("KIOSK_MAINTENANCE_HOME"):
         return paths.base_dir()
+    if is_windows():
+        return paths.user_log_dir().parent / "dev"
     return paths.project_root() / ".dev_data"
 
 
@@ -161,6 +163,7 @@ def main(argv: list[str] | None = None) -> int:
         print("error: the development server only binds to loopback addresses", file=sys.stderr)
         return 2
     data_dir = _resolve_dev_data_dir(args.data_dir)
+    print(f"using development data directory: {data_dir}")
     cfg_path = args.config if args.config is not None else data_dir / "config.json"
     try:
         config = load_config(cfg_path)
