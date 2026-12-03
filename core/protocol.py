@@ -55,6 +55,7 @@ class Method(str, Enum):
     SESSION_LOGOUT = "session.logout"
     MAINTENANCE_CATALOG = "maintenance.catalog"
     MAINTENANCE_EXECUTE = "maintenance.execute"
+    MAINTENANCE_CONSOLE = "maintenance.console"
 
 
 UNAUTHENTICATED_METHODS = frozenset({Method.PING.value, Method.AUTH_CHALLENGE.value, Method.AUTH_LOGIN.value})

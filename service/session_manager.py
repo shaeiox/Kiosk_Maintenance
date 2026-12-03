@@ -14,7 +14,7 @@ import secrets
 import threading
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from audit.audit_logger import AuditEvent
@@ -44,6 +44,7 @@ class Session:
     token_hash: bytes
     elevated_until: float = 0.0
     busy: int = 0  # number of long-running actions in flight
+    cancelled: threading.Event = field(default_factory=threading.Event, repr=False)
 
     @property
     def idle_for(self) -> float:
@@ -183,11 +184,9 @@ class SessionManager:
             now = self._clock()
             doomed: list[tuple[Session, str]] = []
             for session in self._sessions.values():
-                if session.busy:
-                    continue
                 if now >= session.expires_at:
                     doomed.append((session, "lifetime_expired"))
-                elif now - session.last_activity >= self._config.idle_timeout_seconds:
+                elif not session.busy and now - session.last_activity >= self._config.idle_timeout_seconds:
                     doomed.append((session, "idle_timeout"))
             for session, reason in doomed:
                 self._terminate_locked(session, reason)
@@ -204,6 +203,7 @@ class SessionManager:
         self._sessions.pop(session.session_id, None)
         self._by_token.pop(session.token_hash, None)
         session.token_hash = b""  # drop the lookup key as well
+        session.cancelled.set()
         self._audit.log(
             AuditEvent.SESSION_TERMINATED,
             session_id=session.session_id,

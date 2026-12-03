@@ -14,21 +14,21 @@ Authorized technicians press **`Ctrl + Alt + M`** inside the kiosk session, auth
 |---|---|---|
 | `KioskMaintenanceLauncher.exe` (`launcher/main.py`) | Kiosk user session (**unprivileged**, no GUI toolkit) | Registers global hotkey `Ctrl+Alt+M` via `RegisterHotKey` (`MOD_NOREPEAT`), enforces single instance via `Local\` mutex, launches or activates the UI, and keeps working after the UI exits. |
 | `KioskMaintenanceUI.exe` (`ui/app.py`) | Kiosk user session (**unprivileged**, PySide6 dark fullscreen) | Renders Login screen and 8-section Maintenance Dashboard; derives Argon2id keys client-side and wipes secrets immediately; never executes administrative operations directly. |
-| `KioskMaintenanceService.exe` (`service/service.py`) | Session 0 Windows Service (`LocalSystem`) | Owns `credentials.json`, challenge-response authentication, brute-force lockout, connection-bound sessions, step-up elevation, strict allow-listed command execution, and tamper-evident audit logging over a restricted Named Pipe. |
+| `KioskMaintenanceService.exe` (`service/service.py`) | Session 0 Windows Service (`LocalSystem`) | Owns `credentials.json`, challenge-response authentication, brute-force lockout, connection-bound sessions, step-up elevation, allow-listed actions, a separately gated administrator console, and tamper-evident audit logging over a restricted Named Pipe. |
 | `KioskMaintenanceAdmin.exe` (`tools/admin_cli.py`) | Elevated administrator CLI (local / WinRM / SSH) | Provisions credentials (`user add/password/role/disable/remove`), initialises/validates `config.json`, verifies the cryptographic audit chain (`audit verify`), and runs installation health checks (`doctor`). |
 
 ### Explicit Non-Goals (Never Modified)
 - Does **not** replace or intercept Windows Secure Attention Sequence (`Ctrl+Alt+Del`) or Secure Desktop.
 - Does **not** implement or register a Windows Credential Provider or touch system DLLs.
 - Does **not** modify `HKLM\...\Winlogon\Shell` or depend on `Explorer.exe`.
-- Is **not** an arbitrary command execution endpoint: free-form shell strings are never accepted over IPC.
+- Never exposes an unauthenticated shell. The optional free-form console requires an **admin** session and fresh password confirmation; operators/viewers use the allow-listed shortcuts only.
 
 ---
 
 ## Security Highlights
 
 1. **Zero-Password IPC (Argon2id + HMAC-SHA256 Challenge-Response)**
-   - Passwords are never stored in `config.json`, never written to logs, and **never sent over the Named Pipe**.
+   - Authentication passwords are never stored in `config.json`, never written to logs, and **never sent over the Named Pipe**. Do not put secrets in console commands: command text and output excerpts are audited.
    - `auth.challenge` returns a single-use `challenge_id` (60 s TTL), a 32-byte server nonce, the user's salt (or a deterministic HMAC-derived salt for unknown users to prevent account enumeration), and Argon2id parameters (`m=64 MiB, t=3, p=4`).
    - The client derives `K = Argon2id(password, salt, params)` and sends `HMAC-SHA256(K, "KioskMaintenance-auth-v1" | username | server_nonce | client_nonce)`. Failed attempts trigger exponential lockout (`300 s` doubling up to `3600 s`).
 2. **Hardened Named Pipe IPC (`\\.\pipe\KioskMaintenance`)**
@@ -37,13 +37,33 @@ Authorized technicians press **`Ctrl + Alt + M`** inside the kiosk session, auth
    - Framed JSON v1 (`1 MiB` max frame) with strictly monotonic per-connection `seq`, unique request `id` replay cache, and rate limiting.
 3. **Session & Step-Up Privilege Control**
    - Sessions keep only `SHA-256(token)` in memory, bind strictly to `connection_id` (immediately revoked if the pipe disconnects or the UI crashes), and enforce idle (`600 s`) and lifetime (`8 h`) timeouts.
-   - Roles (`operator` vs `admin`) and action tiers (`read`, `standard`, `privileged`). Every `privileged` operation requires `admin` role, a fresh step-up password re-verification (`auth.elevate`, `300 s` window), and explicit confirmation (`confirm=True`).
+   - Roles (`viewer`, `operator`, `admin`) and action tiers (`read`, `standard`, `privileged`). Privileged catalog operations require `admin`, a fresh step-up password re-verification (`auth.elevate`, `300 s` window), and confirmation where specified (`confirm=True`). The free-form console also requires `admin` and fresh step-up elevation; pressing Enter/Run submits the typed command without an additional per-command dialog.
 4. **Allow-Listed Execution & Process/Kiosk Safety**
    - 42 built-in actions across 8 dashboard categories (`System Information`, `Network Diagnostics`, `Service Management`, `Process Management`, `Disk Information`, `Event Logs`, `Command Console`, `Power Management`).
    - `cmd` templates execute fixed `System32` `.exe` argument vectors without `cmd.exe /c`; `powershell` templates execute constant scripts receiving validated parameters solely via `$env:MM_PARAM_*` environment variables.
-   - Process termination refuses system processes (`lsass.exe`, `winlogon.exe`, `csrss.exe`, PID ≤ 4), Maintenance Mode binaries, and the configured Winlogon kiosk shell executable.
+   - The catalog process-termination action refuses system processes (`lsass.exe`, `winlogon.exe`, `csrss.exe`, PID ≤ 4), Maintenance Mode binaries, and the configured Winlogon kiosk shell executable.
+   - The administrator console intentionally permits commands outside the allow-list, with service-account privileges (**LocalSystem** in production). Catalog safety restrictions do **not** constrain free-form commands. Set `command.enable_interactive_console` to `false` and restart the service to retain allow-list-only operation.
 5. **Tamper-Evident Audit Trail**
    - Append-only SHA-256 hash-chained JSONL (`%ProgramData%\KioskMaintenance\logs\audit.log`) with size rotation, automatic secret redaction, and Windows Event Log mirroring (`Application` source `KioskMaintenance`, Event IDs `1000–1301`).
+
+---
+
+## Command Console and Exit
+
+The **Command Console** tab contains a resizable side-by-side layout:
+
+- **Left:** direct PowerShell command entry (default), optional CMD selector, directory prompt, stdout/stderr, status and elapsed time. Enter executes; Up/Down recall history; Esc clears the input line; `cls`, `clear` or `Clear-Host` clear the display.
+- **Right:** all console shortcuts, a text filter and parameter fields. Double-click or **Run in Terminal** executes the allow-listed action; **Insert to Prompt** copies a built-in command into the matching shell for editing, using the selected parameters. Custom catalog extensions remain runnable even when no insertion snippet is available.
+- Free-form commands require an `admin` account and fresh elevation. Operators/viewers retain their permitted shortcuts. The service enforces authorization independently of the UI. Commands, results and access denials are audited.
+- The service controls timeouts (normally 60 seconds, capped by `command.max_timeout_seconds`), bounded output capture and concurrency. Oversized output is marked as truncated, not allowed to exhaust memory or break the IPC frame.
+
+**Shell scope:** this is a command-at-a-time console, not a persistent PTY. Each submission starts a fresh process; filesystem working directories are returned and reused (`Set-Location`/`cd` in PowerShell; standalone `cd`, `chdir`, `cd /d` and drive switches in CMD). Variables, functions and environment changes do not survive between submissions. Output is displayed when a command completes. Interactive prompts (`Read-Host`, password prompts), interactive SSH sessions and full-screen console programs are not supported. On non-Windows development hosts PowerShell requires `pwsh`; PowerShell input is never silently executed as `/bin/sh`.
+
+**Exit is different from Logout:**
+
+- **Exit** in the dashboard, **Exit (Esc)** at Login, Alt+F4, or top-level `exit` in the command input closes all Maintenance UI windows immediately. `exit` remains usable while a command is running.
+- Logout is attempted for at most 500 ms on Exit; the connection is then closed and credentials wiped without waiting for a blocked request. The service detects the disconnect and revokes the session, cancelling an active console process. Late login/status results cannot reopen a window. Background UI workers do not keep Python alive after the Qt event loop ends.
+- **Logout** returns to the Login page instead. The kiosk application, Windows service and hotkey launcher are intentionally **not** stopped by Exit: `Ctrl+Alt+M` can reopen Maintenance Mode later.
 
 ---
 
@@ -76,7 +96,7 @@ python3 -m venv .venv
 .venv/bin/python -m ruff format --check .
 .venv/bin/python -m ruff check .
 
-# Run full automated test suite
+# Run full automated test suite (includes isolated UI-process Exit regressions)
 .venv/bin/python -m pytest -v
 ```
 
@@ -89,6 +109,8 @@ To exercise the UI against a local loopback service on a development workstation
 # Terminal 2: launch UI connected to the loopback development service
 .venv/bin/python -m ui.app --connect 127.0.0.1:8765
 ```
+
+The Windows-only smoke test exercises real PowerShell UTF-8 output, directory changes, failures/native exit codes, and CMD executable paths containing spaces. It is skipped on Linux; run the test suite on Windows before deploying a release.
 
 ---
 

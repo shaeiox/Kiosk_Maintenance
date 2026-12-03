@@ -159,9 +159,14 @@ class RequestDispatcher:
         if method == Method.AUTH_ELEVATE.value:
             return self._auth.elevate(request.params, session)
         if method == Method.MAINTENANCE_CATALOG.value:
-            return {"actions": self._commands.registry.catalog().to_list()}
+            return {
+                "actions": self._commands.registry.catalog().to_list(),
+                "console": self._commands.console_info(),
+            }
         if method == Method.MAINTENANCE_EXECUTE.value:
             return self._execute(request.params, session)
+        if method == Method.MAINTENANCE_CONSOLE.value:
+            return self._console(request.params, session)
         raise ProtocolError(f"unknown method: {method}")
 
     def _execute(self, params: dict[str, Any], session: Any) -> dict[str, Any]:
@@ -178,6 +183,21 @@ class RequestDispatcher:
                 session,
                 elevated=elevated,
                 confirmed=confirmed,
+            )
+        finally:
+            self._sessions.end_activity(session)
+        return {"result": result.to_dict()}
+
+    def _console(self, params: dict[str, Any], session: Any) -> dict[str, Any]:
+        self._sessions.begin_activity(session)
+        try:
+            result = self._commands.execute_console(
+                params.get("shell", "powershell"),
+                params.get("command"),
+                params.get("cwd"),
+                session,
+                timeout_seconds=params.get("timeout"),
+                elevated=self._sessions.is_elevated(session),
             )
         finally:
             self._sessions.end_activity(session)
@@ -202,6 +222,7 @@ class ConnectionHandler:
         self._stop = stop_event or threading.Event()
         self._idle_timeout = idle_timeout
         self._reader = FrameReader(transport.recv_exact)
+        self._finished = threading.Event()
 
     @property
     def state(self) -> ConnectionState:
@@ -211,6 +232,8 @@ class ConnectionHandler:
         """Run until the peer disconnects, the protocol breaks or stop is set."""
 
         self._transport.set_timeout(self._idle_timeout)
+        monitor = threading.Thread(target=self._watch_disconnect, name="ipc-disconnect", daemon=True)
+        monitor.start()
         try:
             while not self._stop.is_set():
                 try:
@@ -222,8 +245,20 @@ class ConnectionHandler:
         except (ConnectionClosedError, TransportError, ProtocolError):
             pass
         finally:
+            self._finished.set()
             self._dispatcher.on_disconnect(self._state)
             self._transport.close()
+            monitor.join(timeout=1)
+
+    def _watch_disconnect(self) -> None:
+        # A synchronous command handler cannot read EOF until the command
+        # finishes. Probe without consuming frames so Exit revokes the session
+        # and cancels its shell even while that handler is running.
+        while not self._finished.wait(0.1):
+            if self._stop.is_set() or self._transport.peer_disconnected():
+                self._dispatcher.on_disconnect(self._state)
+                self._transport.close()
+                return
 
 
 class NamedPipeServer:

@@ -34,6 +34,7 @@ class LoginWindow(QWidget):
         super().__init__(parent)
         self._client = client
         self._busy = False
+        self._closing = False
         self.setWindowTitle("Windows Maintenance Mode")
         self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint)
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, False)
@@ -84,7 +85,7 @@ class LoginWindow(QWidget):
 
         buttons = QHBoxLayout()
         buttons.setSpacing(10)
-        self.cancel_button = QPushButton("Cancel (Esc)")
+        self.cancel_button = QPushButton("Exit (Esc)")
         self.cancel_button.clicked.connect(self.cancelled.emit)
         buttons.addWidget(self.cancel_button)
         self.login_button = QPushButton("Sign in")
@@ -117,9 +118,23 @@ class LoginWindow(QWidget):
         self.activateWindow()
         self.username_edit.setFocus()
 
+    def dismiss(self) -> None:
+        self._closing = True
+        self.password_edit.clear()
+        self.username_edit.clear()
+        self.hide()
+        self.close()
+
+    def closeEvent(self, event: Any) -> None:
+        if self._closing:
+            event.accept()
+        else:
+            self.cancelled.emit()
+            event.ignore()
+
     # -- behaviour --------------------------------------------------------- #
     def keyPressEvent(self, event: QKeyEvent) -> None:
-        if event.key() == Qt.Key.Key_Escape and not self._busy:
+        if event.key() == Qt.Key.Key_Escape:
             self.cancelled.emit()
             event.accept()
             return
@@ -143,10 +158,13 @@ class LoginWindow(QWidget):
         self.username_edit.setEnabled(not busy)
         self.password_edit.setEnabled(not busy)
         self.login_button.setEnabled(not busy)
-        self.cancel_button.setEnabled(not busy)
+        # Exit must remain usable even while the service is unreachable.
+        self.cancel_button.setEnabled(True)
         self.login_button.setText("Signing in…" if busy else "Sign in")
 
     def _on_success(self, session: Any) -> None:
+        if self._closing:
+            return
         self._set_busy(False)
         self.password_edit.clear()
         if isinstance(session, SessionInfo):
@@ -155,6 +173,8 @@ class LoginWindow(QWidget):
             self.error_label.setText("Unexpected response from the maintenance service.")
 
     def _on_error(self, exc: BaseException) -> None:
+        if self._closing:
+            return
         self._set_busy(False)
         message = describe_error(exc)
         if isinstance(exc, MaintenanceError) and exc.code is ErrorCode.AUTH_LOCKED_OUT:

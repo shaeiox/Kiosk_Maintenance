@@ -249,6 +249,7 @@ class CommandConfig:
     max_timeout_seconds: int = 300
     max_output_bytes: int = 262144
     extra_commands_file: str = ""
+    enable_interactive_console: bool = True
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> CommandConfig:
@@ -261,6 +262,7 @@ class CommandConfig:
             extra_commands_file=_str(
                 data, d, "command", "extra_commands_file", allow_empty=True, max_length=1024
             ),
+            enable_interactive_console=_bool(data, d, "command", "enable_interactive_console"),
         )
 
 

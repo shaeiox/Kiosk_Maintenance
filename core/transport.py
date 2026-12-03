@@ -15,7 +15,9 @@ A transport moves raw bytes; framing and message validation live in
 from __future__ import annotations
 
 import contextlib
+import select
 import socket
+import threading
 import time
 from abc import ABC, abstractmethod
 
@@ -55,6 +57,11 @@ class Transport(ABC):
     def set_timeout(self, seconds: float) -> None:
         """Set the deadline used by subsequent send/receive operations."""
 
+    def peer_disconnected(self) -> bool:
+        """Non-consuming liveness probe used while a request handler is busy."""
+
+        return self.closed
+
     @property
     def closed(self) -> bool:
         return False
@@ -65,6 +72,7 @@ class SocketStream(Transport):
 
     def __init__(self, sock: socket.socket, timeout: float = 60.0) -> None:
         self._socket = sock
+        self._recv_lock = threading.Lock()
         self._closed = False
         self.set_timeout(timeout)
 
@@ -85,6 +93,10 @@ class SocketStream(Transport):
             raise ConnectionClosedError(f"send failed: {exc}") from exc
 
     def recv_exact(self, size: int) -> bytes:
+        with self._recv_lock:
+            return self._recv_exact(size)
+
+    def _recv_exact(self, size: int) -> bytes:
         if self._closed:
             raise ConnectionClosedError("transport is closed")
         chunks = bytearray()
@@ -99,6 +111,21 @@ class SocketStream(Transport):
                 raise ConnectionClosedError("peer closed the connection")
             chunks += chunk
         return bytes(chunks)
+
+    def peer_disconnected(self) -> bool:
+        if self._closed:
+            return True
+        # Never race the framing reader between select() and MSG_PEEK. When it
+        # owns the lock it will detect EOF itself; during dispatch the lock is free.
+        if not self._recv_lock.acquire(blocking=False):
+            return False
+        try:
+            readable, _, _ = select.select([self._socket], [], [], 0)
+            return bool(readable) and not self._socket.recv(1, socket.MSG_PEEK)
+        except (OSError, ValueError):
+            return True
+        finally:
+            self._recv_lock.release()
 
     def close(self) -> None:
         if self._closed:
@@ -136,6 +163,8 @@ class PipeStream(Transport):
         self._handle = handle
         self._timeout = max(0.1, float(timeout))
         self._closed = False
+        self._state_lock = threading.Lock()
+        self._active_io = 0
 
     # -- helpers ---------------------------------------------------------- #
     def _new_overlapped(self) -> object:
@@ -160,10 +189,15 @@ class PipeStream(Transport):
 
         deadline = time.monotonic() + self._timeout
         while True:
+            if self._closed:
+                raise ConnectionClosedError("transport is closed")
             remaining_ms = int((deadline - time.monotonic()) * 1000)
             if remaining_ms <= 0:
                 raise TransportTimeoutError(f"timed out while {what}")
-            if win32event.WaitForSingleObject(overlapped.hEvent, remaining_ms) == win32event.WAIT_OBJECT_0:
+            slice_ms = min(remaining_ms, 200)
+            if win32event.WaitForSingleObject(overlapped.hEvent, slice_ms) == win32event.WAIT_OBJECT_0:
+                if self._closed:
+                    raise ConnectionClosedError("transport is closed")
                 return
 
     def _cancel_and_drain(self, overlapped: object) -> None:
@@ -195,9 +229,26 @@ class PipeStream(Transport):
     def set_timeout(self, seconds: float) -> None:
         self._timeout = max(0.1, float(seconds))
 
+    def _begin_io(self) -> None:
+        with self._state_lock:
+            if self._closed:
+                raise ConnectionClosedError("transport is closed")
+            self._active_io += 1
+
+    def _end_io(self) -> None:
+        with self._state_lock:
+            self._active_io -= 1
+            if self._closed and self._active_io == 0:
+                self._close_handle()
+
     def send(self, data: bytes) -> None:
-        if self._closed:
-            raise ConnectionClosedError("transport is closed")
+        self._begin_io()
+        try:
+            self._send(data)
+        finally:
+            self._end_io()
+
+    def _send(self, data: bytes) -> None:
         import pywintypes
         import win32file
 
@@ -212,7 +263,7 @@ class PipeStream(Transport):
                 if err == ERROR_IO_PENDING:
                     try:
                         self._wait(overlapped, "sending")
-                    except TransportTimeoutError:
+                    except TransportError:
                         self._cancel_and_drain(overlapped)
                         raise
                     try:
@@ -226,8 +277,13 @@ class PipeStream(Transport):
                 self._close_overlapped(overlapped)
 
     def recv_exact(self, size: int) -> bytes:
-        if self._closed:
-            raise ConnectionClosedError("transport is closed")
+        self._begin_io()
+        try:
+            return self._recv_exact(size)
+        finally:
+            self._end_io()
+
+    def _recv_exact(self, size: int) -> bytes:
         import pywintypes
         import win32file
 
@@ -242,7 +298,7 @@ class PipeStream(Transport):
                 if err == ERROR_IO_PENDING:
                     try:
                         self._wait(overlapped, "receiving")
-                    except TransportTimeoutError:
+                    except TransportError:
                         self._cancel_and_drain(overlapped)
                         raise
                 try:
@@ -256,14 +312,42 @@ class PipeStream(Transport):
                 self._close_overlapped(overlapped)
         return bytes(chunks)
 
+    def peer_disconnected(self) -> bool:
+        import pywintypes
+        import win32pipe
+
+        with self._state_lock:
+            if self._closed:
+                return True
+            try:
+                win32pipe.PeekNamedPipe(self._handle, 0)
+            except pywintypes.error as exc:
+                return isinstance(self._translate(exc), ConnectionClosedError)
+        return False
+
     def close(self) -> None:
-        if self._closed:
-            return
-        self._closed = True
+        # CancelIo only affects the calling thread. CancelIoEx can interrupt the
+        # worker from the GUI thread; the worker still drains its OVERLAPPED
+        # before releasing the event/buffer and the last worker closes the pipe.
+        import win32file
+
+        with self._state_lock:
+            if self._closed:
+                return
+            self._closed = True
+            if self._active_io:
+                with contextlib.suppress(Exception):
+                    win32file.CancelIoEx(self._handle, None)
+            else:
+                self._close_handle()
+
+    def _close_handle(self) -> None:
         import win32api
 
-        with contextlib.suppress(Exception):  # best effort
-            win32api.CloseHandle(self._handle)
+        if self._handle is not None:
+            with contextlib.suppress(Exception):
+                win32api.CloseHandle(self._handle)
+            self._handle = None
 
     @property
     def closed(self) -> bool:

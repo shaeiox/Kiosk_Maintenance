@@ -38,7 +38,15 @@ class FakeRunner:
         self.calls: list[dict[str, Any]] = []
         self.outcome = outcome or ProcessOutcome(exit_code=0, stdout=b"fake output\n")
 
-    def run(self, argv: list[str], *, env: Any, cwd: Any, timeout: float) -> ProcessOutcome:
+    def run(
+        self,
+        argv: list[str],
+        *,
+        env: Any,
+        cwd: Any,
+        timeout: float,
+        cancel_event: threading.Event | None = None,
+    ) -> ProcessOutcome:
         self.calls.append({"argv": list(argv), "env": dict(env), "cwd": cwd, "timeout": timeout})
         return self.outcome
 

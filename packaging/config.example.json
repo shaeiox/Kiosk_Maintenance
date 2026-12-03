@@ -30,7 +30,8 @@
     "default_timeout_seconds": 30,
     "max_timeout_seconds": 300,
     "max_output_bytes": 262144,
-    "extra_commands_file": ""
+    "extra_commands_file": "",
+    "enable_interactive_console": true
   },
   "audit": {
     "log_file": "audit.log",

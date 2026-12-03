@@ -72,6 +72,7 @@ class DashboardWindow(QMainWindow):
     ) -> None:
         super().__init__(parent)
         self._client = client
+        self._closing = False
         self._polling = False
         self._idle = 0.0
         self._lifetime = 0.0
@@ -104,7 +105,8 @@ class DashboardWindow(QMainWindow):
         self.logout_button = QPushButton("Logout")
         self.logout_button.clicked.connect(self.logout_requested.emit)
         header.addWidget(self.logout_button)
-        self.close_button = QPushButton("Close Maintenance Mode")
+        self.close_button = QPushButton("Exit")
+        self.close_button.setToolTip("Close Maintenance Mode completely and return to the kiosk")
         self.close_button.setObjectName("Danger")
         self.close_button.clicked.connect(self.close_requested.emit)
         header.addWidget(self.close_button)
@@ -135,6 +137,8 @@ class DashboardWindow(QMainWindow):
             panel = panel_cls(client, self)
             if hasattr(panel, "session_changed"):
                 panel.session_changed.connect(self._refresh_header)
+            if isinstance(panel, ConsolePanel):
+                panel.exit_requested.connect(self.close_requested.emit)
             self._panels[name] = panel
             self.stack.addWidget(panel)
             item = QListWidgetItem(name)
@@ -154,6 +158,8 @@ class DashboardWindow(QMainWindow):
 
     # -- lifecycle --------------------------------------------------------- #
     def present(self) -> None:
+        if self._closing:
+            return
         self.showFullScreen()
         self.raise_()
         self.activateWindow()
@@ -164,11 +170,19 @@ class DashboardWindow(QMainWindow):
         self._countdown.stop()
         self._poll.stop()
 
+    def dismiss(self) -> None:
+        self._closing = True
+        self.stop_timers()
+        self.hide()
+        self.close()
+
     def closeEvent(self, event: Any) -> None:
-        # Closing the window always goes through the controller so the session
-        # is terminated first.
-        self.close_requested.emit()
-        event.ignore()
+        if self._closing:
+            event.accept()
+        else:
+            # Alt+F4 uses the same immediate, session-cleaning Exit path.
+            self.close_requested.emit()
+            event.ignore()
 
     # -- session ----------------------------------------------------------- #
     def update_session(self, session: SessionInfo) -> None:
@@ -208,19 +222,19 @@ class DashboardWindow(QMainWindow):
         self.elevation_label.style().polish(self.elevation_label)
 
     def _poll_status(self) -> None:
-        if self._polling:
+        if self._closing or self._polling:
             return
         self._polling = True
         run_async(self, self._client.refresh_status, self._on_status, self._on_status_error)
 
     def _on_status(self, session: Any) -> None:
         self._polling = False
-        if isinstance(session, SessionInfo):
+        if not self._closing and isinstance(session, SessionInfo):
             self.update_session(session)
 
     def _on_status_error(self, exc: BaseException) -> None:
         self._polling = False
-        if not isinstance(exc, MaintenanceError):
+        if self._closing or not isinstance(exc, MaintenanceError):
             return
         if exc.code in _SESSION_END_CODES:
             self.session_ended.emit(describe_error(exc))

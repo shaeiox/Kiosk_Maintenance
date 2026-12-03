@@ -39,7 +39,7 @@ def test_session_idle_lifetime_elevation_and_busy_shield() -> None:
     now[0] += 46.0
     assert not mgr.is_elevated(session)
 
-    # Busy sessions are shielded from reap_expired while a long command runs
+    # Busy sessions are shielded from the idle timeout while a long command runs
     mgr.begin_activity(session)
     now[0] += 70.0
     assert mgr.reap_expired() == 0
@@ -103,3 +103,21 @@ def test_service_host_prepare_start_stop_and_insecure_config_rejection(
     bad_host = ServiceHost(AppConfig(), audit=MemoryAuditLogger(), data_dir=data_dir)
     with pytest.raises(ConfigError):
         bad_host.prepare()
+
+
+def test_busy_session_lifetime_still_cancels_its_shell() -> None:
+    now = [0.0]
+    manager = SessionManager(
+        SessionConfig(idle_timeout_seconds=30, max_lifetime_seconds=60),
+        MemoryAuditLogger(),
+        clock=lambda: now[0],
+    )
+    session, _token = manager.create("admin", Role.ADMIN, "console-connection")
+    manager.begin_activity(session)
+    now[0] = 31.0
+    assert manager.reap_expired() == 0
+    assert not session.cancelled.is_set()
+    now[0] = 61.0
+    assert manager.reap_expired() == 1
+    assert session.cancelled.is_set()
+    assert manager.active_count() == 0

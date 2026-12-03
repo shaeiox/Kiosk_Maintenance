@@ -42,7 +42,7 @@ from ui.dashboard import DashboardWindow
 from ui.login_window import LoginWindow
 from ui.maintenance_client import MaintenanceClient
 
-LOGOUT_GRACE_MS = 3000
+LOGOUT_GRACE_MS = 500
 
 
 class MaintenanceController(QObject):
@@ -75,6 +75,8 @@ class MaintenanceController(QObject):
 
     # -- window flow ------------------------------------------------------- #
     def _on_login_succeeded(self, session: Any) -> None:
+        if self._shutting_down:
+            return
         self._login.hide()
         self._login.reset()
         self._discard_dashboard()
@@ -90,20 +92,25 @@ class MaintenanceController(QObject):
         self._log.info("maintenance session opened for %s (%s)", session.username, session.role.value)
 
     def _on_logout(self) -> None:
+        if self._shutting_down:
+            return
         self._log.info("logout requested")
+        # Disconnect before showing Login. Queuing logout behind a slow command
+        # could otherwise revoke the next user's newly created session.
+        self._client.close()
         self._leave_session("You have been logged out.")
-        run_async(self, self._client.logout, lambda _result: None, self._log_logout_error)
-
-    def _log_logout_error(self, exc: BaseException) -> None:
-        self._log.warning("logout request failed: %s", exc)
 
     def _on_session_ended(self, reason: str) -> None:
+        if self._shutting_down:
+            return
         self._log.info("session ended: %s", reason)
         self._leave_session(f"Your session ended: {reason}")
         # The connection or the session is gone; make sure no token is kept.
         self._client.close()
 
     def _leave_session(self, notice: str) -> None:
+        if self._shutting_down:
+            return
         if self._dashboard is not None:
             self._dashboard.stop_timers()
             self._dashboard.hide()
@@ -114,10 +121,13 @@ class MaintenanceController(QObject):
 
     def _discard_dashboard(self) -> None:
         if self._dashboard is not None:
+            self._dashboard.dismiss()
             self._dashboard.deleteLater()
             self._dashboard = None
 
     def _on_activated(self) -> None:
+        if self._shutting_down:
+            return
         if self._dashboard is not None:
             self._dashboard.present()
         else:
@@ -128,20 +138,30 @@ class MaintenanceController(QObject):
         if self._shutting_down:
             return
         self._shutting_down = True
-        if self._dashboard is not None:
-            self._dashboard.stop_timers()
+        self._hide_windows()
         if logout and self._client.ipc.has_session:
             run_async(self, self._client.logout, lambda _result: self._finish(), lambda _exc: self._finish())
             QTimer.singleShot(LOGOUT_GRACE_MS, self._finish)
         else:
             self._finish()
 
+    def _hide_windows(self) -> None:
+        if self._dashboard is not None:
+            self._dashboard.dismiss()
+        self._login.dismiss()
+        # Also remove any modal elevation/confirmation dialog immediately.
+        for window in self._app.topLevelWidgets():
+            window.hide()
+
     def _finish(self) -> None:
         if self._finished:
             return
         self._finished = True
-        self._client.close()
+        self._shutting_down = True
+        self._hide_windows()
+        self._client.shutdown()
         self._bridge.close()
+        self._app.closeAllWindows()
         self._restore_kiosk_focus()
         self._app.quit()
 
@@ -206,6 +226,8 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
     app = QApplication(sys.argv[:1] + (argv if argv is not None else sys.argv[1:]))
+    # The controller closes windows before its bounded logout grace period.
+    app.setQuitOnLastWindowClosed(False)
     app.setApplicationName("Kiosk Maintenance")
     app.setApplicationVersion(VERSION)
     apply_dark_theme(app)
@@ -219,7 +241,7 @@ def main(argv: list[str] | None = None) -> int:
     except Exception:
         logger.exception("the maintenance UI terminated unexpectedly")
     finally:
-        client.close()
+        controller._finish()
         if mutex is not None:
             mutex.release()
         logger.info("maintenance UI stopped")

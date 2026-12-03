@@ -45,38 +45,63 @@ class IpcClient:
         self._connect = connect
         self._read_timeout = read_timeout
         self._lock = threading.RLock()
+        # Never hold this lock across I/O. close() must interrupt an in-flight request.
+        self._state_lock = threading.RLock()
+        self._generation = 0
+        self._stopping = False
         self._transport: Transport | None = None
         self._reader: FrameReader | None = None
         self._seq = 0
         self._token: bytearray | None = None
         self._session: SessionInfo | None = None
+        self.console_settings: dict[str, Any] = {}
 
     # -- connection -------------------------------------------------------- #
     def connect(self) -> None:
         with self._lock:
-            if self._transport is not None and not self._transport.closed:
-                return
+            with self._state_lock:
+                if self._stopping:
+                    raise ConnectionClosedError("the client is shutting down")
+                if self._transport is not None and not self._transport.closed:
+                    return
+                generation = self._generation
             transport = self._connect()
-            self._transport = transport
-            self._reader = FrameReader(transport.recv_exact)
-            self._seq = 0
+            with self._state_lock:
+                if self._stopping or self._generation != generation:
+                    transport.close()
+                    raise ConnectionClosedError("connection cancelled")
+                self._transport = transport
+                self._reader = FrameReader(transport.recv_exact)
+                self._seq = 0
 
     @property
     def connected(self) -> bool:
-        return self._transport is not None and not self._transport.closed
+        with self._state_lock:
+            return self._transport is not None and not self._transport.closed
 
     def close(self) -> None:
-        with self._lock:
-            self._drop_connection()
+        """Disconnect and wipe credentials without waiting for the request lock."""
 
-    def _drop_connection(self) -> None:
-        self._forget_session()
-        if self._transport is not None:
-            try:
-                self._transport.close()
-            finally:
-                self._transport = None
-                self._reader = None
+        self._drop_connection()
+
+    def shutdown(self) -> None:
+        """Permanently close this client, including a connection still being opened."""
+
+        with self._state_lock:
+            self._stopping = True
+        self.close()
+
+    def _drop_connection(self, expected: Transport | None = None) -> None:
+        with self._state_lock:
+            if expected is not None and self._transport is not expected:
+                return
+            self._generation += 1
+            self._forget_session()
+            transport = self._transport
+            self._transport = None
+            self._reader = None
+        if transport is not None:
+            transport.close()
 
     # -- raw request ------------------------------------------------------- #
     def request(
@@ -90,24 +115,33 @@ class IpcClient:
     ) -> dict[str, Any]:
         """Send one request and return its ``result`` object."""
 
+        with self._state_lock:
+            generation = self._generation
         with self._lock:
-            if self._transport is None or self._reader is None:
-                raise ConnectionClosedError("not connected to the maintenance service")
-            if token is None and use_session_token and self._token is not None:
-                token = self._token.decode("ascii")
-            self._seq += 1
+            with self._state_lock:
+                self._check_generation(generation)
+                transport, reader = self._transport, self._reader
+                if self._stopping or transport is None or reader is None:
+                    raise ConnectionClosedError("not connected to the maintenance service")
+                if token is None and use_session_token and self._token is not None:
+                    token = self._token.decode("ascii")
+                self._seq += 1
+                seq = self._seq
             request_id = secrets.token_hex(16)
-            frame = encode_frame(build_request(request_id, self._seq, method, params, token))
+            frame = encode_frame(build_request(request_id, seq, method, params, token))
             effective_timeout = self._read_timeout if timeout is None else timeout
-            self._transport.set_timeout(effective_timeout)
             try:
-                self._transport.send(frame)
-                response = self._reader.read_message()
+                transport.set_timeout(effective_timeout)
+                transport.send(frame)
+                response = reader.read_message()
             except TransportError:
-                self._drop_connection()
+                self._drop_connection(transport)
                 raise
+            with self._state_lock:
+                if transport is not self._transport or self._stopping:
+                    raise ConnectionClosedError("request cancelled")
             if response.get("id") != request_id:
-                self._drop_connection()
+                self._drop_connection(transport)
                 raise ProtocolError("the response does not match the request")
             return parse_response(response)
 
@@ -118,35 +152,50 @@ class IpcClient:
     def login(self, username: str, password: str | bytes) -> SessionInfo:
         """Authenticate with the challenge-response flow and store the token."""
 
-        challenge = self.request(Method.AUTH_CHALLENGE, {"username": username}, use_session_token=False)
-        client_nonce, proof = self._build_proof(challenge, password)
-        result = self.request(
-            Method.AUTH_LOGIN,
-            {
-                "username": challenge["username"],
-                "challenge_id": challenge["challenge_id"],
-                "client_nonce": client_nonce,
-                "proof": proof,
-            },
-            use_session_token=False,
-        )
-        self._token = bytearray(str(result["token"]).encode("ascii"))
-        self._session = SessionInfo.from_dict(result["session"])
-        return self._session
+        with self._lock:
+            generation = self._generation
+            challenge = self.request(Method.AUTH_CHALLENGE, {"username": username}, use_session_token=False)
+            client_nonce, proof = self._build_proof(challenge, password)
+            result = self.request(
+                Method.AUTH_LOGIN,
+                {
+                    "username": challenge["username"],
+                    "challenge_id": challenge["challenge_id"],
+                    "client_nonce": client_nonce,
+                    "proof": proof,
+                },
+                use_session_token=False,
+            )
+            with self._state_lock:
+                self._check_generation(generation)
+                self._forget_session()
+                self._token = bytearray(str(result["token"]).encode("ascii"))
+                self._session = SessionInfo.from_dict(result["session"])
+                return self._session
 
     def elevate(self, password: str | bytes) -> SessionInfo:
         """Confirm the password again to open the privileged-operation window."""
 
-        if self._token is None or self._session is None:
-            raise ConnectionClosedError("no active session")
-        challenge = self.request(Method.AUTH_CHALLENGE, {"username": self._session.username})
-        client_nonce, proof = self._build_proof(challenge, password)
-        result = self.request(
-            Method.AUTH_ELEVATE,
-            {"challenge_id": challenge["challenge_id"], "client_nonce": client_nonce, "proof": proof},
-        )
-        self._session = SessionInfo.from_dict(result["session"])
-        return self._session
+        with self._lock:
+            with self._state_lock:
+                generation = self._generation
+                if self._token is None or self._session is None:
+                    raise ConnectionClosedError("no active session")
+                username = self._session.username
+            challenge = self.request(Method.AUTH_CHALLENGE, {"username": username})
+            client_nonce, proof = self._build_proof(challenge, password)
+            result = self.request(
+                Method.AUTH_ELEVATE,
+                {"challenge_id": challenge["challenge_id"], "client_nonce": client_nonce, "proof": proof},
+            )
+            with self._state_lock:
+                self._check_generation(generation)
+                self._session = SessionInfo.from_dict(result["session"])
+                return self._session
+
+    def _check_generation(self, generation: int) -> None:
+        if self._stopping or generation != self._generation or self._transport is None:
+            raise ConnectionClosedError("request cancelled")
 
     @staticmethod
     def _build_proof(challenge: dict[str, Any], password: str | bytes) -> tuple[str, str]:
@@ -179,16 +228,22 @@ class IpcClient:
         return client_nonce.hex(), proof.hex()
 
     def status(self) -> SessionInfo:
-        self._session = SessionInfo.from_dict(self.request(Method.SESSION_STATUS)["session"])
-        return self._session
+        with self._lock:
+            generation = self._generation
+            result = self.request(Method.SESSION_STATUS)
+            with self._state_lock:
+                self._check_generation(generation)
+                self._session = SessionInfo.from_dict(result["session"])
+                return self._session
 
     def logout(self) -> None:
-        try:
-            if self._token is not None and self.connected:
-                self.request(Method.SESSION_LOGOUT)
-        finally:
-            with self._lock:
-                self._forget_session()
+        with self._lock:
+            try:
+                if self.has_session and self.connected:
+                    self.request(Method.SESSION_LOGOUT)
+            finally:
+                with self._state_lock:
+                    self._forget_session()
 
     def _forget_session(self) -> None:
         if self._token is not None:
@@ -197,7 +252,9 @@ class IpcClient:
         self._session = None
 
     def catalog(self) -> list[dict[str, Any]]:
-        return list(self.request(Method.MAINTENANCE_CATALOG)["actions"])
+        result = self.request(Method.MAINTENANCE_CATALOG)
+        self.console_settings = dict(result.get("console") or {})
+        return list(result["actions"])
 
     def execute(
         self,
@@ -215,12 +272,31 @@ class IpcClient:
             timeout=timeout,
         )["result"]
 
+    def console(
+        self,
+        command: str,
+        *,
+        shell: str = "powershell",
+        cwd: str | None = None,
+        timeout: float | None = None,
+        command_timeout: float = 60.0,
+    ) -> dict[str, Any]:
+        """Run one interactive PowerShell or CMD command in the administrator console."""
+
+        payload: dict[str, Any] = {"shell": shell, "command": command, "timeout": command_timeout}
+        if cwd:
+            payload["cwd"] = cwd
+        read_timeout = timeout if timeout is not None else command_timeout + 30.0
+        return self.request(Method.MAINTENANCE_CONSOLE, payload, timeout=read_timeout)["result"]
+
     @property
     def has_session(self) -> bool:
-        return self._token is not None
+        with self._state_lock:
+            return self._token is not None
 
     @property
     def session(self) -> SessionInfo | None:
         """Last known session snapshot (``None`` when logged out)."""
 
-        return self._session
+        with self._state_lock:
+            return self._session
